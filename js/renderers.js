@@ -47,6 +47,11 @@
     x: '<line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>',
     cards: '<rect x="5" y="4" width="14" height="16" rx="2.5"/><path d="M9 9h6"/><path d="M9 13h4"/>',
     metronome: '<path d="M6 20h12L15 4H9L6 20Z"/><line x1="12" y1="15" x2="17" y2="7"/><circle cx="15.5" cy="9.4" r="1.5" fill="currentColor" stroke="none"/>',
+    link: '<path d="M9.5 14.5l5-5"/><path d="M11 7l1.6-1.6a4.2 4.2 0 0 1 6 6L17 13"/><path d="M13 17l-1.6 1.6a4.2 4.2 0 0 1-6-6L7 11"/>',
+    printer: '<path d="M7 9V3.5h10V9"/><rect x="3.5" y="9" width="17" height="8" rx="2"/><path d="M7 14h10v6.5H7z" fill="var(--bg-card)"/>',
+    timer: '<circle cx="12" cy="13.5" r="7.5"/><path d="M12 9.5v4l2.5 1.8"/><path d="M9.5 2.8h5"/>',
+    chevronLeft: '<path d="M14.5 6l-6 6 6 6"/>',
+    chevronRight: '<path d="M9.5 6l6 6-6 6"/>',
     capo: '<rect x="4" y="6" width="16" height="4.5" rx="2"/><path d="M7 10.5v7.5a2 2 0 0 0 2 2h1"/>',
     sliders: '<line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.2" fill="var(--bg-card)"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2.2" fill="var(--bg-card)"/>'
   };
@@ -130,7 +135,6 @@
       return padTop + (5 - s) * stringStep;
     }
 
-    const preferFlat = [5, 10, 3, 8].includes(T.normalizePc(rootPc));
     const q = T.QUALITY_MAP[qualityId];
     const allowedIntervals = q ? new Set(q.intervals) : new Set();
 
@@ -246,7 +250,7 @@
           const cx = fretCenterPos(f);
           const cy = stringY(s);
           const midi = T.TUNING_MIDI[s] + f + capo;
-          const noteTxt = T.noteName(pc, preferFlat);
+          const noteTxt = T.chordNoteName(rootPc, pc, qualityId);
           const octave = Math.floor(midi / 12) - 1;
           const txt = displayMode === 'notes' ? noteTxt : ivInfo.label === '1' ? 'R' : ivInfo.label;
           parts.push(`
@@ -334,7 +338,7 @@
       const pc = (T.TUNING_PC[s] + f) % 12;
       const midi = T.TUNING_MIDI[s] + f + capo;
       const octave = Math.floor(midi / 12) - 1;
-      const noteTxt = T.noteName(pc, preferFlat);
+      const noteTxt = interactive ? T.noteName(pc) : T.chordNoteName(rootPc, pc, qualityId);
       const ivInfo = interactive
         ? { label: noteTxt, category: 'root' }
         : T.getIntervalForNote(rootPc, pc, qualityId);
@@ -398,7 +402,6 @@
     const fingers = voicing.fingers || [0, 0, 0, 0, 0, 0];
     const rootPc = voicing.rootPc;
     const qualityId = voicing.qualityId;
-    const preferFlat = [5, 10, 3, 8].includes(T.normalizePc(rootPc));
 
     const startFret = voicing.startFret || 1;
     const visibleFrets = Math.max(4, (voicing.maxFret || 4) - startFret + 1);
@@ -432,7 +435,7 @@
     } else {
       parts.push(`<line class="cb-fret" x1="${padLeft}" y1="${padTop}" x2="${padLeft + gridW}" y2="${padTop}"/>`);
       const labelX = leftHanded ? padLeft + gridW + 14 : padLeft - 15;
-      parts.push(`<text class="cb-start-fret" x="${labelX}" y="${(padTop + rowStep * 0.62).toFixed(1)}" text-anchor="middle">${startFret}fr</text>`);
+      parts.push(`<text class="cb-start-fret" x="${labelX}" y="${padTop + 3}" text-anchor="middle">${startFret}fr</text>`);
     }
 
     for (let r = 1; r <= numRows; r++) {
@@ -470,7 +473,7 @@
 
       const pc = (T.TUNING_PC[s] + f) % 12;
       const ivInfo = T.getIntervalForNote(rootPc, pc, qualityId);
-      const noteTxt = T.noteName(pc, preferFlat);
+      const noteTxt = T.chordNoteName(rootPc, pc, qualityId);
 
       if (f === 0) {
         parts.push(`<circle class="cb-open ${catClass(ivInfo.category)} ${isDimmed ? 'is-dimmed' : ''}" cx="${cx.toFixed(1)}" cy="${padTop - 16}" r="5.2"/>`);

@@ -475,6 +475,7 @@
         originName: v.originName || null,
         shiftFrets: v.shiftFrets || 0,
         baseRef: v.baseRef || null,
+        curated: !!v.curated,
         minFret: win.minFret,
         maxFret: win.maxFret,
         startFret: win.startFret,
@@ -485,7 +486,7 @@
     // 1. Add curated open & beginner shapes first
     const curated = CURATED_VOICINGS[key] || [];
     for (const c of curated) {
-      addVoicing(c);
+      addVoicing(Object.assign({ curated: true }, c));
     }
 
     // 2. Transpose movable templates
@@ -557,9 +558,12 @@
     results.sort((a, b) => {
       const dr = (diffRank[a.difficulty] || 0) - (diffRank[b.difficulty] || 0);
       if (dr !== 0) return dr;
-      const sr = (shapeRank[a.shape] || 5) - (shapeRank[b.shape] || 5);
+      // `??` and not `||`: open shapes rank 0 and must stay first
+      const sr = (shapeRank[a.shape] ?? 5) - (shapeRank[b.shape] ?? 5);
       if (sr !== 0) return sr;
-      return a.minFret - b.minFret;
+      // Hand-picked shapes come before generated ones, in the order they are written
+      if (a.curated !== b.curated) return a.curated ? -1 : 1;
+      return a.curated ? 0 : a.minFret - b.minFret;
     });
 
     cache.set(key, results);
@@ -578,6 +582,11 @@
   function getBestVoicing(rootPc, qualityId, level) {
     const list = getVoicingsForLevel(rootPc, qualityId, level || 'beginner', false);
     return list[0] || getVoicings(rootPc, qualityId)[0] || null;
+  }
+
+  // Short name of a shape, one character per string: x02010
+  function fretsCode(frets) {
+    return frets.map((f) => (f < 0 ? 'x' : f.toString(36))).join('');
   }
 
   // Pick a voicing closest in fret position to a target anchor fret (for smooth progressions)
@@ -679,9 +688,10 @@
       const fA = voicingA.frets[s];
       const fB = voicingB.frets[s];
       if (fA > 0 && fB > 0) {
-        if (fA === fB) {
+        // A pivot is the SAME finger staying put, not just the same fret on the same string
+        if (fA === fB && voicingA.fingers[s] === voicingB.fingers[s]) {
           pivots.push({ stringIndex: s, stringNum: 6 - s, fret: fA, fingerA: voicingA.fingers[s], fingerB: voicingB.fingers[s] });
-        } else if (voicingA.fingers[s] > 0 && voicingA.fingers[s] === voicingB.fingers[s]) {
+        } else if (fA !== fB && voicingA.fingers[s] > 0 && voicingA.fingers[s] === voicingB.fingers[s]) {
           guides.push({ stringIndex: s, stringNum: 6 - s, from: fA, to: fB, finger: voicingA.fingers[s] });
         }
       }
@@ -700,6 +710,7 @@
     getVoicingsForLevel,
     getBestVoicing,
     getClosestVoicing,
+    fretsCode,
     compareWithParent,
     analyzeTransition
   };

@@ -28,7 +28,7 @@ git push -u origin main
 
 *(Remplace `3dnxstudio` si tu crées le dépôt sous un autre compte ou organisation.)*
 
-Dès le push, le workflow GitHub Actions **Verify FretAtlas** (`.github/workflows/verify.yml`) se lance automatiquement et vérifie les 1 852 assertions (accords, voicings, DSP, suites et traductions).
+Dès le push, le workflow GitHub Actions **Verify FretAtlas** (`.github/workflows/verify.yml`) se lance automatiquement et vérifie les 5 814 assertions (accords, voicings, DSP, suites et traductions).
 
 ---
 
@@ -63,6 +63,10 @@ git push
 
 GitHub Pages redéploie automatiquement le site dans la minute.
 
+**Et les appareils qui ont déjà l'appli ?** Ils ouvrent d'abord leur copie locale, comparent ensuite les fichiers avec ceux du site, puis proposent « Une nouvelle version est prête — Recharger ». Il n'y a ni numéro de version ni liste de fichiers à tenir à jour : `sw.js` lit la liste dans `index.html` et la feuille de style. Un nouveau script doit donc seulement être ajouté à `index.html`, et à la liste en tête de `tests/verify.mjs`.
+
+*(GitHub garde les fichiers en cache jusqu'à 10 minutes : la nouvelle version peut mettre ce temps à être vue.)*
+
 ---
 
 ## 5. Installer sur téléphone ou tablette (PWA)
@@ -71,4 +75,6 @@ Une fois l'URL GitHub Pages ouverte sur mobile ou tablette :
 - **iOS (Safari)** : icône *Partager* → **Sur l'écran d'accueil**.
 - **Android (Chrome)** : menu `⋮` → **Installer l'application** / **Ajouter à l'écran d'accueil**.
 
-L'application s'ouvre en plein écran (sans barre d'adresse) et sauvegarde automatiquement tes favoris, tes notes mnémotechniques et ta progression dans le stockage local de l'appareil.
+L'application s'ouvre en plein écran (sans barre d'adresse) et sauvegarde automatiquement tes favoris, tes notes mnémotechniques et ta progression dans le stockage local de l'appareil. Après cette première ouverture, elle fonctionne aussi **sans connexion**.
+
+Sur iPhone et iPad, Safari peut effacer les données d'un site non installé après 7 jours sans visite : mieux vaut installer l'appli, ou exporter le carnet de temps en temps.

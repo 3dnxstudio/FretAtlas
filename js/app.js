@@ -6,6 +6,8 @@
   const T = FA.theory;
   const V = FA.voicings;
   const P = FA.progressions;
+  const Pr = FA.practice;
+  const L = FA.links;
   const A = FA.audio;
   const R = FA.renderers;
   const I = FA.i18n;
@@ -13,6 +15,20 @@
   const ic = R.icon;
 
   const STORAGE_KEY = 'fretatlas_state_v1';
+  const MAX_STEPS = 16;
+  const TITLE_MAX = 80;
+  const TRANS_BPM_MAX = 140;
+  const TRANS_RAMPS = [0, 2, 5];
+  // What the notebook exports and imports, and everything kept between visits
+  const NOTEBOOK_KEYS = ['favorites', 'notes', 'mastery', 'savedProgressions', 'minuteRecords'];
+  const PERSISTED_KEYS = [
+    ...NOTEBOOK_KEYS,
+    'level', 'theme', 'leftHanded', 'displayMode', 'showAllChordTones', 'compareBase', 'rootPc', 'qualityId', 'recentChords',
+    'keyRootPc', 'keyMode', 'capo', 'useSevenths', 'bpm', 'pattern', 'progCountIn', 'selectedProgId', 'activeProgSource',
+    'customSteps', 'customTitle', 'customKey',
+    'practiceSubTab', 'deckMode', 'fcMode', 'quizScore',
+    'transitionA', 'transitionB', 'transitionBpm', 'transitionBeats', 'transitionRamp', 'transitionCountIn'
+  ];
 
   const state = {
     tab: 'explorer',
@@ -44,18 +60,27 @@
     activeProgSource: 'preset',
     bpm: 104,
     pattern: 'folk',
+    progCountIn: false,
+    customTitle: '',
+    customKey: null, // key the custom progression was written in
     progVoicingOverrides: {},
     customSteps: [],
+    builderChord: { rootPc: 0, qualityId: 'maj' },
     stageMode: false,
     playingStepIdx: -1,
     playingBeatIdx: -1,
+    playingStepProgress: 0,
 
     // Reverse Finder
     reverseFrets: [-1, 3, 2, 0, 1, 0],
 
     // Practice
-    practiceSubTab: 'flashcards',
+    practiceSubTab: 'flashcards', // 'flashcards' | 'transitions' | 'minute'
     deckMode: 'level',
+    fcMode: 'play', // 'play' | 'diagram' | 'ear'
+    quiz: null,
+    quizScore: { diagram: { streak: 0, best: 0 }, ear: { streak: 0, best: 0 } },
+    flashcardFree: false, // keep going once the day's reviews are done
     flashcardCurrent: null,
     flashcardRevealed: false,
     flashcardHint: false,
@@ -63,8 +88,13 @@
     transitionB: { rootPc: 0, qualityId: 'maj', voicingIdx: 0 },
     transitionBpm: 76,
     transitionBeats: 4,
+    transitionRamp: 0,
+    transitionCountIn: true,
+    transitionLiveBpm: 0, // tempo reached by the running speed-up
     transitionBar: -1,
     transitionBeat: -1,
+    minute: { phase: 'idle', count: 0 }, // 'idle' | 'count' | 'run' | 'enter'
+    minuteRecords: {},
 
     // Notebook
     favorites: ['0:maj', '7:maj', '2:maj', '9:m', '4:m'],
@@ -90,6 +120,94 @@
     return { rootPc: parseInt(r, 10) || 0, qualityId: q || 'maj' };
   }
 
+  // Notebook data comes from a user file or localStorage: keep only well-formed entries
+  function isKnownQuality(qualityId) {
+    return Object.prototype.hasOwnProperty.call(T.QUALITY_MAP, qualityId);
+  }
+
+  function isKnownPattern(key) {
+    return Object.prototype.hasOwnProperty.call(P.STRUM_PATTERNS, key);
+  }
+
+  function cleanBpm(value) {
+    const bpm = Math.round(Number(value));
+    return bpm > 0 ? Math.max(56, Math.min(160, bpm)) : null;
+  }
+
+  function cleanChordKeys(list) {
+    return Array.from(new Set(list)).filter((key) => {
+      const m = /^(\d{1,2}):(\w+)$/.exec(key);
+      return !!m && Number(m[1]) < 12 && isKnownQuality(m[2]);
+    });
+  }
+
+  // Degree and role are not stored: they follow from the key (see T.describeDegree)
+  function cleanSteps(list) {
+    return (Array.isArray(list) ? list : [])
+      .filter((s) => s && Number.isInteger(s.rootPc) && isKnownQuality(s.qualityId))
+      .map((s) => {
+        const step = {
+          rootPc: T.normalizePc(s.rootPc),
+          qualityId: s.qualityId,
+          beats: Number.isInteger(s.beats) && s.beats >= 1 && s.beats <= 16 ? s.beats : 4
+        };
+        // Position chosen for a saved or shared step (V.fretsCode)
+        if (/^[0-9a-ox]{6}$/.test(s.frets)) step.frets = s.frets;
+        return step;
+      })
+      .slice(0, MAX_STEPS);
+  }
+
+  function cleanNotebook(data) {
+    const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+    const out = {};
+    if (Array.isArray(data.favorites)) out.favorites = cleanChordKeys(data.favorites);
+    if (isObj(data.notes)) {
+      out.notes = {};
+      cleanChordKeys(Object.keys(data.notes)).forEach((k) => {
+        if (typeof data.notes[k] === 'string') out.notes[k] = data.notes[k];
+      });
+    }
+    if (isObj(data.mastery)) {
+      out.mastery = {};
+      cleanChordKeys(Object.keys(data.mastery)).forEach((k) => {
+        const m = data.mastery[k] || {};
+        out.mastery[k] = {
+          level: Math.max(0, Math.min(Pr.MAX_LEVEL, Math.round(Number(m.level)) || 0)),
+          nextDue: Number(m.nextDue) || 0
+        };
+      });
+    }
+    if (isObj(data.minuteRecords)) {
+      out.minuteRecords = {};
+      Object.keys(data.minuteRecords).forEach((key) => {
+        const pair = cleanChordKeys(key.split('|'));
+        const rec = data.minuteRecords[key];
+        if (pair.length !== 2 || !isObj(rec) || !Array.isArray(rec.runs)) return;
+        const cleaned = rec.runs.filter(isObj).reduce((acc, r) => Pr.addMinuteRun(acc, r.n, Number(r.at) || 0), null);
+        // The record itself may be older than the last runs kept
+        if (cleaned) out.minuteRecords[Pr.pairKey(...pair)] = { best: Math.max(cleaned.best, Pr.addMinuteRun(null, rec.best, 0).best), runs: cleaned.runs };
+      });
+    }
+    if (Array.isArray(data.savedProgressions)) {
+      out.savedProgressions = data.savedProgressions
+        .filter(isObj)
+        .map((sp, i) => ({
+          id: String(sp.id || `sp_import_${i}`),
+          // Older saves glued the key to the title: "Campfire Acoustic (G Major)"
+          title: String(sp.title || '').replace(/ \([A-G][#b]? [^()]+\)$/, '').slice(0, TITLE_MAX),
+          keyRootPc: T.normalizePc(Math.round(Number(sp.keyRootPc)) || 0),
+          keyMode: sp.keyMode === 'minor' ? 'minor' : 'major',
+          capo: Math.max(0, Math.min(9, Math.round(Number(sp.capo)) || 0)),
+          bpm: cleanBpm(sp.bpm),
+          pattern: isKnownPattern(sp.pattern) ? sp.pattern : null,
+          steps: cleanSteps(sp.steps)
+        }))
+        .filter((sp) => sp.steps.length > 0);
+    }
+    return out;
+  }
+
   function recordRecentChord(rootPc, qualityId) {
     const k = chordKey(rootPc, qualityId);
     state.recentChords = [k, ...state.recentChords.filter((x) => x !== k)].slice(0, 6);
@@ -100,39 +218,51 @@
       const raw = global.localStorage && global.localStorage.getItem(STORAGE_KEY);
       if (!raw) return;
       const saved = JSON.parse(raw);
-      const pick = [
-        'level', 'theme', 'leftHanded', 'displayMode', 'showAllChordTones',
-        'compareBase', 'rootPc', 'qualityId', 'keyRootPc', 'keyMode', 'capo',
-        'favorites', 'notes', 'mastery', 'savedProgressions', 'customSteps', 'recentChords'
-      ];
-      pick.forEach((k) => {
+      PERSISTED_KEYS.forEach((k) => {
         if (saved[k] !== undefined) state[k] = saved[k];
       });
+      Object.assign(state, cleanNotebook(state));
+      state.customSteps = cleanSteps(state.customSteps);
+      state.recentChords = cleanChordKeys(Array.isArray(state.recentChords) ? state.recentChords : []);
+      state.bpm = cleanBpm(state.bpm) || 104;
+      if (!isKnownPattern(state.pattern)) state.pattern = 'folk';
+      if (state.activeProgSource !== 'custom' || !state.customSteps.length) state.activeProgSource = 'preset';
+      state.customTitle = String(state.customTitle || '');
+      if (!state.customKey || !Number.isInteger(state.customKey.rootPc)) state.customKey = null;
+      cleanPracticeSettings();
     } catch (_) {}
+  }
+
+  function cleanPracticeSettings() {
+    const oneOf = (key, allowed) => {
+      if (!allowed.includes(state[key])) state[key] = allowed[0];
+    };
+    oneOf('practiceSubTab', ['flashcards', 'transitions', 'minute']);
+    oneOf('deckMode', ['level', 'due', 'favorites', 'key']);
+    oneOf('fcMode', ['play', 'diagram', 'ear']);
+    oneOf('transitionBeats', [4, 2, 8]);
+    oneOf('transitionRamp', TRANS_RAMPS);
+    state.transitionBpm = Math.max(48, Math.min(TRANS_BPM_MAX, Math.round(Number(state.transitionBpm)) || 76));
+    [['transitionA', 7], ['transitionB', 0]].forEach(([key, rootPc]) => {
+      const [valid] = cleanSteps([state[key]]);
+      state[key] = valid ? { rootPc: valid.rootPc, qualityId: valid.qualityId } : { rootPc, qualityId: 'maj' };
+    });
+    const count = (v) => Math.max(0, Math.round(Number(v)) || 0);
+    const score = state.quizScore || {};
+    state.quizScore = {};
+    ['diagram', 'ear'].forEach((mode) => {
+      const m = score[mode] || {};
+      state.quizScore[mode] = { streak: count(m.streak), best: count(m.best) };
+    });
   }
 
   function savePersistedState() {
     try {
       if (!global.localStorage) return;
-      const payload = {
-        level: state.level,
-        theme: state.theme,
-        leftHanded: state.leftHanded,
-        displayMode: state.displayMode,
-        showAllChordTones: state.showAllChordTones,
-        compareBase: state.compareBase,
-        rootPc: state.rootPc,
-        qualityId: state.qualityId,
-        keyRootPc: state.keyRootPc,
-        keyMode: state.keyMode,
-        capo: state.capo,
-        favorites: state.favorites,
-        notes: state.notes,
-        mastery: state.mastery,
-        savedProgressions: state.savedProgressions,
-        customSteps: state.customSteps,
-        recentChords: state.recentChords
-      };
+      const payload = {};
+      PERSISTED_KEYS.forEach((k) => {
+        payload[k] = state[k];
+      });
       global.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch (_) {}
   }
@@ -142,14 +272,48 @@
   }
 
   let toastTimer = null;
-  function showToast(msg) {
+  let toastAction = null;
+  // action: { label, run } adds a button to the message
+  function showToast(msg, options) {
     const el = document.getElementById('toast');
     if (!el) return;
-    el.textContent = msg;
+    const opts = options || {};
+    toastAction = opts.action || null;
+    el.innerHTML = `<span>${esc(msg)}</span>${toastAction ? `<button class="toast-btn" data-action="toast-action">${esc(toastAction.label)}</button>` : ''}`;
     el.classList.add('is-visible');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('is-visible'), 2500);
+    toastTimer = setTimeout(hideToast, toastAction ? 8000 : opts.long ? 5000 : 2500);
   }
+
+  function hideToast() {
+    clearTimeout(toastTimer);
+    toastAction = null;
+    const el = document.getElementById('toast');
+    if (el) el.classList.remove('is-visible');
+  }
+
+  // A message that can wait: never takes the place of an "Undo" still on screen
+  function showNotice(msg, options) {
+    if (toastAction) setTimeout(() => showNotice(msg, options), 1000);
+    else showToast(msg, options);
+  }
+
+  // Run a destructive change on some state keys, and offer to put them back
+  function withUndo(message, keys, change) {
+    const before = JSON.stringify(keys.map((k) => state[k]));
+    change();
+    savePersistedState();
+    render();
+    const undo = () => {
+      JSON.parse(before).forEach((value, i) => {
+        state[keys[i]] = value;
+      });
+      savePersistedState();
+      render();
+    };
+    showToast(message, { action: { label: t('common.undo'), run: undo } });
+  }
+  const PROGRESSION_KEYS = ['customSteps', 'activeProgSource', 'customTitle', 'customKey', 'progVoicingOverrides', 'keyRootPc', 'keyMode', 'capo', 'bpm', 'pattern', 'tab'];
 
   // Trigger synchronized visual vibration on a fretboard string & note dot!
   function animateFretboardString(stringIdx, fretNum) {
@@ -180,30 +344,68 @@
 
   function stopAudioAndResetIndicators() {
     A.stopAll();
+    cancelMinute();
+    if (state.transitionLiveBpm > state.transitionBpm) showToast(t('practice.reachedTempo', { bpm: state.transitionLiveBpm }), { long: true });
     state.playingStepIdx = -1;
     state.playingBeatIdx = -1;
     state.transitionBar = -1;
     state.transitionBeat = -1;
+    state.transitionLiveBpm = 0;
     updatePlaybackHighlights();
   }
 
+  // Both hands are on the guitar: the phone must not go to sleep while something plays
+  let wakeLock = null;
+  function keepScreenOn(on) {
+    const nav = global.navigator;
+    if (!nav || !nav.wakeLock) return;
+    if (on && !wakeLock) {
+      const asked = nav.wakeLock.request('screen').catch(() => null);
+      wakeLock = asked;
+      // The browser drops it when the page is hidden: ask again at the next beat
+      asked.then((lock) => lock && lock.addEventListener('release', () => {
+        if (wakeLock === asked) wakeLock = null;
+      }));
+    } else if (!on && wakeLock) {
+      wakeLock.then((lock) => lock && lock.release());
+      wakeLock = null;
+    }
+  }
+
+  // Keep the chord being played visible: in a strip that scrolls sideways, or down the stage of a long progression
+  function followInStrip(el) {
+    const box = el.parentElement;
+    if (el.classList.contains('stage-chord-card')) {
+      const { top, bottom } = el.getBoundingClientRect();
+      const header = document.querySelector('.stage-header').getBoundingClientRect();
+      if (top < Math.max(0, header.bottom) || bottom > global.innerHeight - 80) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      return;
+    }
+    if (!box || box.scrollWidth <= box.clientWidth + 1) return;
+    const b = box.getBoundingClientRect();
+    const e = el.getBoundingClientRect();
+    if (e.left < b.left || e.right > b.right) box.scrollBy({ left: e.left - b.left - 12, behavior: 'smooth' });
+  }
+
   function updatePlaybackHighlights() {
+    keepScreenOn(A.isPlaying() || state.minute.phase === 'count' || state.minute.phase === 'run');
     document.querySelectorAll('[data-prog-step]').forEach((card) => {
-      const idx = parseInt(card.getAttribute('data-prog-step'), 10);
-      card.classList.toggle('is-playing', idx === state.playingStepIdx);
+      const playing = parseInt(card.getAttribute('data-prog-step'), 10) === state.playingStepIdx;
+      if (playing && !card.classList.contains('is-playing')) followInStrip(card);
+      card.classList.toggle('is-playing', playing);
+      card.style.setProperty('--progress', playing ? state.playingStepProgress : 0);
     });
     document.querySelectorAll('[data-prog-beat]').forEach((b) => {
       const idx = parseInt(b.getAttribute('data-prog-beat'), 10);
       b.classList.toggle('is-lit', idx === state.playingBeatIdx);
     });
-    const playBtn = document.getElementById('progPlayBtn');
-    if (playBtn) {
+    document.querySelectorAll('[data-prog-play]').forEach((playBtn) => {
       const active = A.isPlaying() && state.tab === 'progressions';
       playBtn.classList.toggle('is-active', active);
       playBtn.innerHTML = active
         ? `${ic('stop', 15)} ${esc(t('common.stop'))}`
         : `${ic('play', 15)} ${esc(t('common.play'))}`;
-    }
+    });
     const metroBtn = document.getElementById('metroPlayBtn');
     if (metroBtn) {
       const active = A.isPlaying() && state.tab === 'practice';
@@ -211,6 +413,12 @@
       metroBtn.innerHTML = active
         ? `${ic('stop', 15)} ${esc(t('practice.stopMetronome'))}`
         : `${ic('play', 15)} ${esc(t('practice.startMetronome'))}`;
+    }
+    const transBpm = document.querySelector('[data-action="set-trans-bpm"]');
+    if (transBpm) {
+      const bpm = state.transitionLiveBpm || state.transitionBpm;
+      transBpm.value = bpm;
+      transBpm.parentElement.querySelector('span').textContent = `${bpm} ${t('common.bpm')}`;
     }
     document.querySelectorAll('[data-trans-card]').forEach((el) => {
       const bar = parseInt(el.getAttribute('data-trans-card'), 10);
@@ -470,7 +678,7 @@
               <span class="search-icon">${ic('search', 15)}</span>
               <input type="text" id="chordSearchInput" class="search-input"
                      value="${esc(state.searchQuery)}"
-                     placeholder="${esc(t('common.searchPlaceholder'))}" autocomplete="off"/>
+                     placeholder="${esc(t('common.searchPlaceholder'))}" aria-label="${esc(t('common.searchPlaceholder'))}" autocomplete="off"/>
               <div id="chordSearchDropdown" class="search-dropdown"></div>
             </div>
 
@@ -522,17 +730,22 @@
           </div>
         </div>
 
-        <!-- Hero Stage: Chord Card + Full 15-Fret Interactive Neck -->
+        <!-- Hero Stage: chord card + memory on the side, neck + voicings in the main column.
+             On small screens the wrappers dissolve and CSS orders the panels (see styles.css) -->
         <div class="explorer-stage">
+          <div class="stage-side">
           <div class="panel hero-chord-card">
             <div class="chord-title-row">
               <div>
                 <div class="chord-big-name">${esc(chordName)}</div>
                 <div class="chord-full-label">${esc(T.noteName(state.rootPc))} ${esc(t(`qualities.${state.qualityId}.name`))}</div>
               </div>
-              <button class="star-btn ${isFav ? 'is-fav' : ''}" data-action="toggle-fav" title="${esc(t('common.favorite'))}">
-                ${ic(isFav ? 'starFill' : 'star', 18)}
-              </button>
+              <div class="chord-title-actions">
+                <button class="star-btn" data-action="share-chord" title="${esc(t('common.share'))}" aria-label="${esc(t('common.share'))}">${ic('link', 17)}</button>
+                <button class="star-btn ${isFav ? 'is-fav' : ''}" data-action="toggle-fav" title="${esc(t('common.favorite'))}" aria-label="${esc(t('common.favorite'))}">
+                  ${ic(isFav ? 'starFill' : 'star', 18)}
+                </button>
+              </div>
             </div>
 
             <p class="chord-mood-line">${esc(t(`qualities.${state.qualityId}.mood`))}</p>
@@ -603,6 +816,39 @@
             </div>
           </div>
 
+          <div class="panel memory-panel">
+            <div class="panel-header">
+              <h2 class="panel-title with-icon">${ic('practice', 18)} ${esc(t('explorer.memoryCardTitle'))}</h2>
+              ${
+                diffData
+                  ? `<span class="badge badge-soft">${esc(t('explorer.diffTitle'))} ${esc(diffData.parentName)}</span>`
+                  : ''
+              }
+            </div>
+
+            <ul class="memory-list">
+              ${memoryItems
+                .map(
+                  (it) => `
+                <li class="memory-item tone-${it.tone}">
+                  <span class="mem-icon">${it.icon ? ic(it.icon, 15) : esc(it.sym)}</span>
+                  <span>${esc(it.text)}</span>
+                </li>
+              `
+                )
+                .join('')}
+            </ul>
+
+            <div class="personal-note-box">
+              <label for="personalNoteInput" class="note-label">${esc(t('explorer.personalNoteLabel'))}</label>
+              <input id="personalNoteInput" type="text" class="note-input"
+                     value="${esc(personalNote)}"
+                     placeholder="${esc(t('explorer.personalNotePlaceholder'))}"/>
+            </div>
+          </div>
+          </div>
+
+          <div class="stage-main">
           <div class="panel fretboard-panel">
             <div class="fretboard-toolbar">
               <div class="segmented-sm" role="group" aria-label="${esc(t('explorer.displayMode'))}">
@@ -676,10 +922,7 @@
               <span class="kbd-hint">${esc(t('common.shortcuts'))}</span>
             </div>
           </div>
-        </div>
 
-        <!-- Bottom Grid: Voicings Carousel + Memory Card -->
-        <div class="explorer-lower-grid">
           <div class="panel voicings-panel">
             <div class="panel-header">
               <div>
@@ -716,36 +959,6 @@
                 .join('')}
             </div>
           </div>
-
-          <div class="panel memory-panel">
-            <div class="panel-header">
-              <h2 class="panel-title with-icon">${ic('practice', 18)} ${esc(t('explorer.memoryCardTitle'))}</h2>
-              ${
-                diffData
-                  ? `<span class="badge badge-soft">${esc(t('explorer.diffTitle'))} ${esc(diffData.parentName)}</span>`
-                  : ''
-              }
-            </div>
-
-            <ul class="memory-list">
-              ${memoryItems
-                .map(
-                  (it) => `
-                <li class="memory-item tone-${it.tone}">
-                  <span class="mem-icon">${it.icon ? ic(it.icon, 15) : esc(it.sym)}</span>
-                  <span>${esc(it.text)}</span>
-                </li>
-              `
-                )
-                .join('')}
-            </ul>
-
-            <div class="personal-note-box">
-              <label for="personalNoteInput" class="note-label">${esc(t('explorer.personalNoteLabel'))}</label>
-              <input id="personalNoteInput" type="text" class="note-input"
-                     value="${esc(personalNote)}"
-                     placeholder="${esc(t('explorer.personalNotePlaceholder'))}"/>
-            </div>
           </div>
         </div>
       </section>
@@ -767,14 +980,16 @@
     let vibe = '';
 
     if (state.activeProgSource === 'custom' && state.customSteps.length > 0) {
-      title = t('progressions.builderTitle');
+      title = state.customTitle || t('progressions.builderTitle');
       steps = state.customSteps.map((st) => {
         const soundingRootPc = T.normalizePc(st.rootPc);
         const shapeRootPc = T.normalizePc(soundingRootPc - capo);
+        const degree = T.describeDegree(soundingRootPc, st.qualityId, state.keyRootPc, mode);
         return {
           qualityId: st.qualityId,
-          roman: st.roman || '',
-          role: st.role || 'tonic',
+          roman: degree.roman,
+          role: degree.role,
+          beats: st.beats || 4,
           soundingRootPc,
           soundingName: T.formatChordName(soundingRootPc, st.qualityId, preferFlatSound),
           shapeRootPc,
@@ -805,7 +1020,295 @@
       });
     });
 
-    return { title, vibe, steps: resolvedSteps };
+    const { beats, barLength } = A.buildLoopTimeline(resolvedSteps, P.STRUM_PATTERNS.folk);
+    return { title, vibe, steps: resolvedSteps, barLength, bars: beats.length / barLength };
+  }
+
+  function durationLabel(beats, barLength) {
+    const isBars = beats % barLength === 0;
+    const n = isBars ? beats / barLength : beats;
+    if (n === 1) return t(isBars ? 'progressions.oneBar' : 'progressions.oneBeat');
+    return t(isBars ? 'progressions.bars' : 'progressions.beats', { n });
+  }
+
+  // Short mark next to a chord name, only when it does not last one bar of 4
+  function beatsMark(step) {
+    const beats = step.beats || 4;
+    if (beats === 4) return '';
+    const mark = beats % 4 === 0 ? `×${beats / 4}` : `♩×${beats}`;
+    return ` <small class="beats-mark" title="${esc(durationLabel(beats, 4))}">${mark}</small>`;
+  }
+
+  // --- Custom progression ---
+  function useCustomProgression() {
+    if (state.activeProgSource !== 'custom') state.progVoicingOverrides = {};
+    state.activeProgSource = 'custom';
+    state.customKey = { rootPc: state.keyRootPc, mode: state.keyMode };
+  }
+
+  // Edit the steps while each one keeps the position chosen for it
+  function editCustomSteps(edit) {
+    const rows = state.customSteps.map((step, i) => ({ step, voicing: state.progVoicingOverrides[i] }));
+    edit(rows);
+    state.customSteps = rows.map((r) => r.step);
+    state.progVoicingOverrides = {};
+    rows.forEach((r, i) => {
+      if (r.voicing !== undefined) state.progVoicingOverrides[i] = r.voicing;
+    });
+  }
+
+  function addCustomStep(rootPc, qualityId) {
+    if (state.customSteps.length >= MAX_STEPS) {
+      showToast(t('progressions.builderFull', { max: MAX_STEPS }));
+      return;
+    }
+    const wasPlaying = A.isPlaying();
+    useCustomProgression();
+    const inThree = state.customSteps.length > 0 && getActiveProgressionData().barLength === 3;
+    editCustomSteps((rows) => rows.push({ step: { rootPc, qualityId, beats: inThree ? 3 : 4 } }));
+    savePersistedState();
+    render();
+    if (wasPlaying) startCurrentProgressionLoop(false);
+    const cards = document.querySelectorAll('.prog-step-card');
+    if (cards.length) followInStrip(cards[cards.length - 1]);
+  }
+
+  // True when replacing the custom progression would lose work that is not in the notebook
+  function customIsUnsaved() {
+    const stepsKey = (list) => JSON.stringify(withoutPositions(cleanSteps(list)));
+    return state.customSteps.length > 0 && !state.savedProgressions.some((p) => stepsKey(p.steps) === stepsKey(state.customSteps));
+  }
+
+  function replaceCustomProgression(load) {
+    if (customIsUnsaved()) {
+      withUndo(t('notebook.replacedProgression'), PROGRESSION_KEYS, load);
+      return;
+    }
+    load();
+    savePersistedState();
+    render();
+  }
+
+  // Steps as they are saved and shared: the position is written only when it was chosen
+  function stepsOf(activeSteps) {
+    return activeSteps.map((s) => {
+      const step = { rootPc: s.soundingRootPc, qualityId: s.qualityId, beats: s.beats };
+      if (s.voicingIdx > 0) step.frets = V.fretsCode(s.voicing.frets);
+      return step;
+    });
+  }
+
+  function withoutPositions(steps) {
+    return steps.map((s) => ({ rootPc: s.rootPc, qualityId: s.qualityId, beats: s.beats }));
+  }
+
+  // The progression on screen, as it is saved, shared and printed
+  function currentSuite() {
+    const active = getActiveProgressionData();
+    return {
+      title: active.title,
+      bpm: state.bpm,
+      pattern: state.pattern,
+      keyRootPc: state.keyRootPc,
+      keyMode: state.keyMode,
+      capo: state.capo,
+      steps: stepsOf(active.steps)
+    };
+  }
+
+  function loadSuite(suite) {
+    state.keyRootPc = suite.keyRootPc;
+    state.keyMode = suite.keyMode;
+    state.capo = suite.capo || 0;
+    if (suite.bpm) state.bpm = suite.bpm;
+    if (suite.pattern) state.pattern = suite.pattern;
+    state.customTitle = suite.title;
+    state.customSteps = withoutPositions(suite.steps);
+    useCustomProgression();
+    // Positions this level does not show fall back to the usual one
+    state.progVoicingOverrides = {};
+    suite.steps.forEach((step, i) => {
+      if (!step.frets) return;
+      const shapes = V.getVoicingsForLevel(T.normalizePc(step.rootPc - state.capo), step.qualityId, state.level, state.level === 'advanced');
+      const idx = shapes.findIndex((v) => V.fretsCode(v.frets) === step.frets);
+      if (idx > 0) state.progVoicingOverrides[i] = idx;
+    });
+    state.tab = 'progressions';
+    state.stageMode = false;
+  }
+
+  function saveToNotebook(suite) {
+    state.savedProgressions.unshift(Object.assign({ id: `sp_${Date.now()}` }, suite));
+  }
+
+  // A link opened by mistake must not cost anything: unsaved work goes to the notebook first
+  function openSharedSuite(raw) {
+    const [suite] = cleanNotebook({ savedProgressions: [raw] }).savedProgressions;
+    if (!suite || suite.steps.length !== raw.steps.length) return t('progressions.sharedBroken');
+    if (!suite.title) suite.title = t('progressions.builderTitle');
+    const sameSteps = JSON.stringify(withoutPositions(suite.steps)) === JSON.stringify(state.customSteps);
+    const keep = customIsUnsaved() && !sameSteps;
+    if (keep) {
+      const key = state.customKey || { rootPc: state.keyRootPc, mode: state.keyMode };
+      saveToNotebook(
+        state.activeProgSource === 'custom'
+          ? currentSuite()
+          : { title: state.customTitle || t('progressions.builderTitle'), keyRootPc: key.rootPc, keyMode: key.mode, capo: 0, bpm: null, pattern: null, steps: state.customSteps }
+      );
+    }
+    loadSuite(suite);
+    savePersistedState();
+    return keep ? t('progressions.sharedKept') : t('progressions.sharedOpened', { title: suite.title });
+  }
+
+  // --- Address bar: Back goes to the previous screen, and the address of a chord can be copied as is ---
+  function currentHash() {
+    if (state.tab === 'explorer') {
+      const { active } = getActiveExplorerVoicings();
+      return L.chordHash({ rootPc: state.rootPc, qualityId: state.qualityId, frets: state.voicingIdx > 0 && active ? V.fretsCode(active.frets) : '' });
+    }
+    return L.tabHash(state.tab === 'progressions' && state.stageMode ? 'stage' : state.tab);
+  }
+
+  let lastScreen = '';
+  function syncAddress() {
+    if (!global.history || !global.location) return;
+    const screen = `${state.tab}:${state.stageMode}`;
+    const isNewScreen = lastScreen && screen !== lastScreen;
+    lastScreen = screen;
+    const hash = currentHash();
+    if (global.location.hash === hash) return;
+    try {
+      global.history[isNewScreen ? 'pushState' : 'replaceState'](null, '', hash);
+    } catch (_) {} // some browsers refuse it for a page opened from a file
+  }
+
+  // Follow the address: at start, with Back and Forward, or when a link is pasted. Returns a message to show, if any
+  function followAddress() {
+    const route = global.location ? L.parseHash(global.location.hash) : null;
+    if (!route) return '';
+    state.tab = route.tab;
+    state.stageMode = !!route.stage;
+    state.audioMenuOpen = false;
+    lastScreen = '';
+    if (route.broken) return t(route.tab === 'explorer' ? 'explorer.sharedBroken' : 'progressions.sharedBroken');
+    if (route.progression) return openSharedSuite(route.progression);
+    if (route.chord) {
+      if (!isKnownQuality(route.chord.qualityId)) return t('explorer.sharedBroken');
+      state.rootPc = route.chord.rootPc;
+      state.qualityId = route.chord.qualityId;
+      state.highlightFinger = 0;
+      const find = () => getActiveExplorerVoicings().list.findIndex((v) => V.fretsCode(v.frets) === route.chord.frets);
+      state.voicingIdx = 0;
+      if (route.chord.frets && find() < 0) {
+        const before = state.showAllVoicings;
+        state.showAllVoicings = true;
+        if (find() < 0) state.showAllVoicings = before;
+      }
+      state.voicingIdx = route.chord.frets ? Math.max(0, find()) : 0;
+      recordRecentChord(state.rootPc, state.qualityId);
+      savePersistedState();
+    }
+    return '';
+  }
+
+  function openAddress() {
+    const isSuite = !!global.location && global.location.hash.startsWith('#progression=');
+    const message = followAddress();
+    render();
+    if (isSuite) revealActiveProgression();
+    if (message) showToast(message, { long: true });
+  }
+
+  // The progression sits under the key and its chords: on phones, below the first screen
+  function revealActiveProgression() {
+    const panel = document.querySelector('.active-prog-panel');
+    if (panel) panel.scrollIntoView({ block: 'start' });
+  }
+
+  function shareLink(hash, title) {
+    const nav = global.navigator;
+    const isFile = global.location.protocol === 'file:';
+    const url = global.location.href.split(/[?#]/)[0] + hash;
+    // On phones and tablets the system sheet offers messages, mail... On a computer, copying is quicker
+    if (nav.share && !isFile && global.matchMedia('(pointer: coarse)').matches) {
+      nav.share({ title, url }).catch(() => {});
+      return;
+    }
+    const copied = nav.clipboard ? nav.clipboard.writeText(url) : Promise.reject();
+    copied.then(
+      () => showToast(t(isFile ? 'common.linkCopiedFile' : 'common.linkCopied'), { long: isFile }),
+      () => showLinkDialog(url)
+    );
+  }
+
+  // The browser did not allow copying: show the link, already selected
+  function showLinkDialog(url) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'app-dialog';
+    dialog.setAttribute('aria-labelledby', 'linkDialogTitle');
+    dialog.innerHTML = `
+      <form method="dialog">
+        <h2 id="linkDialogTitle" class="panel-title">${esc(t('common.linkManual'))}</h2>
+        <input class="link-field" readonly value="${esc(url)}" aria-labelledby="linkDialogTitle"/>
+        <div class="app-dialog-actions"><button class="btn btn-primary">${esc(t('common.close'))}</button></div>
+      </form>`;
+    document.body.appendChild(dialog);
+    dialog.addEventListener('close', () => dialog.remove());
+    dialog.showModal();
+    dialog.querySelector('input').select();
+  }
+
+  function renderBuilderBar(activeProg) {
+    if (state.activeProgSource !== 'custom') {
+      return `
+        <div class="builder-bar">
+          <button class="btn btn-sm btn-secondary" data-action="customize-prog">${ic('sliders', 14)} ${esc(t('progressions.customize'))}</button>
+          ${
+            state.customSteps.length > 0
+              ? `<button class="btn btn-sm btn-ghost" data-action="use-custom-prog">${esc(t('progressions.builderTitle'))} (${state.customSteps.length})</button>`
+              : ''
+          }
+        </div>`;
+    }
+    const chord = state.builderChord;
+    const degree = T.describeDegree(chord.rootPc, chord.qualityId, state.keyRootPc, state.keyMode);
+    const label = esc(t('progressions.addChordLabel'));
+    const qualities = T.QUALITIES.filter((q) => T.isLevelAllowed(q.level, state.level) || q.id === chord.qualityId);
+    return `
+      <div class="builder-bar">
+        <span class="row-label">${label}</span>
+        <select class="select-sm" data-action="set-builder-chord" data-field="rootPc" aria-label="${label}">
+          ${T.NOTES.map((n, pc) => `<option value="${pc}" ${pc === chord.rootPc ? 'selected' : ''}>${n}</option>`).join('')}
+        </select>
+        <select class="select-sm" data-action="set-builder-chord" data-field="qualityId" aria-label="${label}">
+          ${qualities.map((q) => `<option value="${q.id}" ${q.id === chord.qualityId ? 'selected' : ''}>${esc(t(`qualities.${q.id}.short`))}</option>`).join('')}
+        </select>
+        <span class="builder-degree">
+          <span class="roman-badge">${esc(degree.roman)}</span>
+          <span class="psc-role role-${degree.role}">${esc(t(`progressions.roles.${degree.role}`))}</span>
+        </span>
+        <button class="btn btn-sm btn-primary" data-action="add-custom-step" data-root="${chord.rootPc}" data-quality="${chord.qualityId}">+ ${esc(t('common.add'))}</button>
+        <span class="builder-count">${activeProg.steps.length} / ${MAX_STEPS}</span>
+        <button class="btn btn-sm btn-ghost" data-action="clear-custom-prog">${esc(t('common.clear'))}</button>
+      </div>`;
+  }
+
+  // Order and length of a step, only in the custom progression
+  const STEP_BEATS = [1, 2, 3, 4, 6, 8, 12, 16];
+  function renderStepEditor(st, idx, activeProg) {
+    const options = STEP_BEATS.includes(st.beats) ? STEP_BEATS : STEP_BEATS.concat(st.beats).sort((x, y) => x - y);
+    const moveBtn = (dir, icon, key, disabled) => `
+      <button class="psc-move" data-action="move-custom-step" data-idx="${idx}" data-dir="${dir}" ${disabled ? 'disabled' : ''}
+              title="${esc(t(key))}" aria-label="${esc(t(key))}">${ic(icon, 14)}</button>`;
+    return `
+      <div class="psc-edit">
+        ${moveBtn(-1, 'chevronLeft', 'progressions.moveLeft', idx === 0)}
+        <select class="select-sm" data-action="set-step-beats" data-idx="${idx}" aria-label="${esc(t('progressions.duration'))}">
+          ${options.map((n) => `<option value="${n}" ${n === st.beats ? 'selected' : ''}>${esc(durationLabel(n, activeProg.barLength))}</option>`).join('')}
+        </select>
+        ${moveBtn(1, 'chevronRight', 'progressions.moveRight', idx === activeProg.steps.length - 1)}
+      </div>`;
   }
 
   function optimizeProgressionVoicings() {
@@ -850,9 +1353,9 @@
     return t('progressions.pivotGuide', { string: g.stringNum, from: g.from, to: g.to });
   }
 
-  function renderPatternBeatStrip(patternKey) {
+  function renderPatternBeatStrip(patternKey, barLength) {
     const events = P.STRUM_PATTERNS[patternKey] || [];
-    const beats = [0, 1, 2, 3];
+    const beats = [0, 1, 2, 3].slice(0, barLength);
     return `
       <div class="rhythm-strip" aria-label="Strum rhythm">
         ${beats
@@ -873,17 +1376,31 @@
     `;
   }
 
+  // Small screens: the loop stays one tap away wherever the page is scrolled
+  function renderPlaybar(activeProg) {
+    return `
+      <div class="prog-playbar">
+        <div class="ppb-info">
+          <span class="ppb-title">${esc(activeProg.title)}</span>
+          <span class="ppb-chords">
+            ${activeProg.steps
+              .map((st, idx) => `<span class="ppb-chord ${state.playingStepIdx === idx ? 'is-playing' : ''}" data-prog-step="${idx}">${esc(state.capo > 0 ? st.shapeName : st.soundingName)}</span>`)
+              .join('')}
+          </span>
+        </div>
+        <button data-prog-play class="btn btn-primary ${A.isPlaying() ? 'is-active' : ''}" data-action="toggle-prog-play">
+          ${ic(A.isPlaying() ? 'stop' : 'play', 15)} ${esc(t(A.isPlaying() ? 'common.stop' : 'common.play'))}
+        </button>
+      </div>
+    `;
+  }
+
   function renderProgressionsView() {
     const lang = I.getLang();
-    const diatonic = T.getDiatonicChords(state.keyRootPc, state.keyMode, state.useSevenths);
+    const diatonic = T.getDiatonicChords(state.keyRootPc, state.keyMode, state.useSevenths && state.level !== 'beginner');
     const capoTip = state.capo === 0 ? T.suggestCapo(state.keyRootPc, state.keyMode) : null;
-    const keyLabel = `${T.noteName(state.keyRootPc, T.preferFlatForKey(state.keyRootPc, state.keyMode))} ${t(
-      state.keyMode === 'minor' ? 'progressions.minorScale' : 'progressions.majorScale'
-    )}`;
-    const shapeKeyPc = T.normalizePc(state.keyRootPc - state.capo);
-    const shapeKeyLabel = `${T.noteName(shapeKeyPc)} ${t(
-      state.keyMode === 'minor' ? 'progressions.minorScale' : 'progressions.majorScale'
-    )}`;
+    const keyLabel = keyName(state.keyRootPc, state.keyMode);
+    const shapeKeyLabel = keyName(T.normalizePc(state.keyRootPc - state.capo), state.keyMode);
 
     const styleKeys = ['all', 'pop', 'folk', 'sad', 'blues', 'lofi', 'jazz', 'latin', 'epic', 'funk'];
     const filteredProgs = P.getProgressions({
@@ -904,6 +1421,7 @@
     }
 
     const activePatternKeys = Object.keys(P.STRUM_PATTERNS);
+    const hasLengths = activeProg.steps.some((st) => st.beats !== 4);
 
     if (state.stageMode) {
       return `
@@ -918,12 +1436,12 @@
               }
             </div>
             <div class="stage-controls">
-              ${renderPatternBeatStrip(state.pattern)}
+              ${renderPatternBeatStrip(state.pattern, activeProg.barLength)}
               <label class="bpm-control">
                 <span>${state.bpm} ${esc(t('common.bpm'))}</span>
                 <input type="range" min="56" max="160" value="${state.bpm}" data-action="set-bpm"/>
               </label>
-              <button id="progPlayBtn" class="btn btn-primary ${A.isPlaying() ? 'is-active' : ''}" data-action="toggle-prog-play">
+              <button data-prog-play class="btn btn-primary ${A.isPlaying() ? 'is-active' : ''}" data-action="toggle-prog-play">
                 ${ic(A.isPlaying() ? 'stop' : 'play', 15)} ${esc(t(A.isPlaying() ? 'common.stop' : 'common.play'))}
               </button>
               <button class="btn btn-secondary" data-action="toggle-stage-mode">${esc(t('progressions.exitStage'))}</button>
@@ -943,6 +1461,7 @@
                       <span class="stage-chord-name">${esc(state.capo > 0 ? st.shapeName : st.soundingName)}</span>
                       <span class="roman-badge">${esc(st.roman)}</span>
                     </div>
+                    ${hasLengths ? `<div class="stage-length">${esc(durationLabel(st.beats, activeProg.barLength))}</div>` : ''}
                     ${state.capo > 0 ? `<div class="stage-capo-sub">${esc(t('progressions.soundingAs'))} ${esc(st.soundingName)}</div>` : ''}
                     <div class="stage-diagram">
                       ${R.renderChordDiagramSVG(st.voicing, { size: 'hero', displayMode: state.displayMode, leftHanded: state.leftHanded, pivotStrings: pivotSet })}
@@ -952,6 +1471,7 @@
               })
               .join('')}
           </div>
+          ${renderPlaybar(activeProg)}
         </section>
       `;
     }
@@ -1056,7 +1576,7 @@
                       <div class="dc-mini">${R.renderChordDiagramSVG(bestV, { size: 'mini', leftHanded: state.leftHanded })}</div>
                     </button>
                     <div class="dc-actions">
-                      <button class="dc-btn" data-action="add-custom-step" data-root="${ch.rootPc}" data-quality="${ch.qualityId}" data-roman="${esc(ch.roman)}" data-role="${ch.role}" title="${esc(t('common.add'))}">+ ${esc(t('common.add'))}</button>
+                      <button class="dc-btn" data-action="add-custom-step" data-root="${ch.rootPc}" data-quality="${ch.qualityId}" title="${esc(t('common.add'))}">+ ${esc(t('common.add'))}</button>
                       <button class="dc-btn ghost" data-action="jump-explorer" data-root="${shapeRoot}" data-quality="${ch.qualityId}" title="${esc(t('common.openInExplorer'))}">${ic('arrowUpRight', 13)}</button>
                     </div>
                   </div>
@@ -1071,8 +1591,14 @@
           <div class="prog-header-bar">
             <div>
               <div class="prog-title-wrap">
-                <h2 class="panel-title">${esc(activeProg.title)}</h2>
+                ${
+                  state.activeProgSource === 'custom'
+                    ? `<input class="prog-title-input" data-action="set-custom-title" maxlength="${TITLE_MAX}" value="${esc(state.customTitle)}"
+                              placeholder="${esc(t('progressions.builderTitle'))}" aria-label="${esc(t('progressions.titleLabel'))}"/>`
+                    : `<h2 class="panel-title">${esc(activeProg.title)}</h2>`
+                }
                 <span class="badge badge-soft">${esc(keyLabel)}</span>
+                ${Number.isInteger(activeProg.bars) ? `<span class="badge badge-soft">${esc(durationLabel(activeProg.bars * activeProg.barLength, activeProg.barLength))}</span>` : ''}
               </div>
               ${activeProg.vibe ? `<p class="panel-sub">${esc(activeProg.vibe)}</p>` : ''}
             </div>
@@ -1091,7 +1617,12 @@
                 <input type="range" min="56" max="160" value="${state.bpm}" data-action="set-bpm"/>
               </label>
 
-              <button id="progPlayBtn" class="btn btn-primary ${A.isPlaying() ? 'is-active' : ''}" data-action="toggle-prog-play">
+              <label class="toggle-chip ${state.progCountIn ? 'is-on' : ''}">
+                <input type="checkbox" data-action="toggle-prog-countin" ${state.progCountIn ? 'checked' : ''}/>
+                <span>${esc(t('common.countIn'))}</span>
+              </label>
+
+              <button data-prog-play class="btn btn-primary ${A.isPlaying() ? 'is-active' : ''}" data-action="toggle-prog-play">
                 ${ic(A.isPlaying() ? 'stop' : 'play', 14)} ${esc(t(A.isPlaying() ? 'common.stop' : 'common.play'))}
               </button>
 
@@ -1103,13 +1634,21 @@
                 ${ic('stage', 14)} ${esc(t('progressions.stageMode'))}
               </button>
 
-              <button class="btn btn-ghost" data-action="save-active-progression" title="${esc(t('progressions.saveProgression'))}">
-                ${ic('star', 15)}
-              </button>
+              <div class="prog-file-actions">
+                <button class="btn btn-ghost" data-action="save-active-progression" title="${esc(t('progressions.saveProgression'))}" aria-label="${esc(t('progressions.saveProgression'))}">
+                  ${ic('star', 15)}
+                </button>
+                <button class="btn btn-ghost" data-action="share-progression" title="${esc(t('common.share'))}" aria-label="${esc(t('common.share'))}">
+                  ${ic('link', 15)}
+                </button>
+                <button class="btn btn-ghost" data-action="print" title="${esc(t('common.print'))}" aria-label="${esc(t('common.print'))}">
+                  ${ic('printer', 15)}
+                </button>
+              </div>
             </div>
           </div>
 
-          ${renderPatternBeatStrip(state.pattern)}
+          ${renderPatternBeatStrip(state.pattern, activeProg.barLength)}
 
           <div class="prog-timeline">
             ${activeProg.steps
@@ -1157,6 +1696,13 @@
                       }
                       <button class="psc-jump" data-action="jump-explorer" data-root="${st.shapeRootPc}" data-quality="${st.qualityId}" title="${esc(t('common.openInExplorer'))}">${ic('arrowUpRight', 13)}</button>
                     </div>
+                    ${
+                      state.activeProgSource === 'custom'
+                        ? renderStepEditor(st, idx, activeProg)
+                        : hasLengths
+                          ? `<div class="psc-length">${esc(durationLabel(st.beats, activeProg.barLength))}</div>`
+                          : ''
+                    }
                   </div>
                 `;
 
@@ -1173,17 +1719,7 @@
               .join('')}
           </div>
 
-          ${
-            state.customSteps.length > 0
-              ? `<div class="custom-switcher-bar">
-                  <span>${esc(t('progressions.builderTitle'))} (${state.customSteps.length})</span>
-                  <div class="sp-actions">
-                    <button class="btn btn-sm ${state.activeProgSource === 'custom' ? 'btn-primary' : 'btn-secondary'}" data-action="use-custom-prog">${esc(t('progressions.builderTitle'))}</button>
-                    <button class="btn btn-sm btn-ghost" data-action="clear-custom-prog">${esc(t('common.clear'))}</button>
-                  </div>
-                </div>`
-              : ''
-          }
+          ${renderBuilderBar(activeProg)}
         </div>
 
         <!-- Style & Mood Library -->
@@ -1219,7 +1755,7 @@
                     <div class="pc-chords">
                       ${resolved
                         .map(
-                          (s) => `<span class="pc-chord-pill">${esc(state.capo > 0 ? s.shapeName : s.soundingName)} <small>${esc(s.roman)}</small></span>`
+                          (s) => `<span class="pc-chord-pill">${esc(state.capo > 0 ? s.shapeName : s.soundingName)} <small>${esc(s.roman)}</small>${beatsMark(s)}</span>`
                         )
                         .join('')}
                     </div>
@@ -1230,6 +1766,8 @@
               .join('')}
           </div>
         </div>
+
+        ${renderPlaybar(activeProg)}
       </section>
     `;
   }
@@ -1332,6 +1870,9 @@
   // TAB 4: PRACTICE & MEMORY TRAINER
   // =========================================================
   function getPracticeDeck() {
+    if (state.deckMode === 'due' && state.fcMode === 'play') {
+      return dueKeys().map(parseChordKey);
+    }
     if (state.deckMode === 'favorites') {
       return state.favorites.map(parseChordKey);
     }
@@ -1398,214 +1939,597 @@
     ];
   }
 
+  // Reviews due today first, then new chords, then nothing (see FA.practice)
   function pickNextFlashcard(excludeKey) {
-    const deck = getPracticeDeck();
-    if (!deck.length) {
-      state.flashcardCurrent = null;
-      return;
-    }
-    const now = Date.now();
-    const weighted = [];
-    deck.forEach((item) => {
-      const k = chordKey(item.rootPc, item.qualityId);
-      if (deck.length > 1 && k === excludeKey) return;
-      const m = state.mastery[k] || { level: 0, nextDue: 0 };
-      const dueBonus = m.nextDue <= now ? 3 : 1;
-      const weight = Math.max(1, (4 - (m.level || 0)) * dueBonus);
-      for (let i = 0; i < weight; i++) weighted.push(item);
-    });
-    const pool = weighted.length ? weighted : deck;
-    state.flashcardCurrent = pool[Math.floor(Math.random() * pool.length)];
+    const keys = getPracticeDeck().map((c) => chordKey(c.rootPc, c.qualityId));
+    const next = Pr.pickCard(keys, state.mastery, { now: Date.now(), exclude: excludeKey, free: state.flashcardFree });
+    state.flashcardCurrent = next ? parseChordKey(next) : null;
     state.flashcardRevealed = false;
     state.flashcardHint = false;
   }
 
-  function renderPracticeView() {
-    const deck = getPracticeDeck();
-    if (!state.flashcardCurrent && deck.length > 0) pickNextFlashcard(null);
+  function resetExercise() {
+    state.flashcardFree = false;
+    state.flashcardCurrent = null;
+    state.quiz = null;
+  }
 
-    const masteredCount = deck.filter((item) => {
-      const m = state.mastery[chordKey(item.rootPc, item.qualityId)];
-      return m && m.level >= 2;
-    }).length;
+  function dueKeys() {
+    const now = Date.now();
+    return Object.keys(state.mastery).filter((k) => state.mastery[k].nextDue <= now);
+  }
+
+  function daysLabel(days) {
+    if (days <= 0) return t('practice.inNow');
+    return days === 1 ? t('practice.inOneDay') : t('practice.inDays', { n: days });
+  }
+
+  function daysUntil(time) {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    return Math.max(1, Math.round((time - today.getTime()) / 86400000));
+  }
+
+  function newQuiz() {
+    const last = state.quiz && state.quiz.answer;
+    const question =
+      state.fcMode === 'ear' ? Pr.earQuestion(state.level, { last }) : Pr.diagramQuestion(getPracticeDeck(), { last });
+    state.quiz = question ? Object.assign(question, { mode: state.fcMode, picked: -1 }) : null;
+  }
+
+  function playQuizChord(chord, mode) {
+    const v = V.getBestVoicing(chord.rootPc, chord.qualityId, state.level);
+    A.stopAll();
+    if (v) A.playChord(v.frets, { mode: mode || 'down' });
+  }
+
+  function nextQuiz() {
+    newQuiz();
+    render();
+    if (state.quiz && state.quiz.mode === 'ear') playQuizChord(state.quiz.answer);
+  }
+
+  function answerQuiz(idx) {
+    const quiz = state.quiz;
+    if (!quiz || !quiz.choices[idx]) return;
+    const chosen = quiz.choices[idx];
+    if (quiz.picked < 0) {
+      quiz.picked = idx;
+      const score = state.quizScore[quiz.mode];
+      score.streak = chosen.qualityId === quiz.answer.qualityId && chosen.rootPc === quiz.answer.rootPc ? score.streak + 1 : 0;
+      score.best = Math.max(score.best, score.streak);
+      savePersistedState();
+      render();
+      showWholeStage();
+    }
+    playQuizChord(chosen);
+  }
+
+  function rateFlashcard(rating) {
+    if (!state.flashcardCurrent || !state.flashcardRevealed) return;
+    const k = chordKey(state.flashcardCurrent.rootPc, state.flashcardCurrent.qualityId);
+    const now = Date.now();
+    const prev = state.mastery[k];
+    // Practising ahead of time must not push a review further away
+    const early = prev && prev.nextDue > now;
+    if (!early || rating === 0) state.mastery[k] = Pr.rate(prev, rating, now);
+    savePersistedState();
+    pickNextFlashcard(k);
+    render();
+  }
+
+  // On phones the buttons to press next are below the fold: bring the card up under the header
+  function showWholeStage() {
+    const last = document.querySelector('.fc-rating-row, .quiz-verdict');
+    const nav = document.getElementById('mobileNav');
+    const limit = nav && nav.getClientRects().length ? nav.getBoundingClientRect().top : global.innerHeight;
+    if (last && last.getBoundingClientRect().bottom > limit) document.querySelector('.flashcard-stage').scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }
+
+  function revealFlashcard() {
+    if (!state.flashcardCurrent) return;
+    state.flashcardRevealed = true;
+    render();
+    showWholeStage();
+    playQuizChord(state.flashcardCurrent);
+  }
+
+  function renderDeckBar() {
+    const isPlay = state.fcMode === 'play';
     const keyLabel = `${T.noteName(state.keyRootPc)} ${t(state.keyMode === 'minor' ? 'progressions.minorScale' : 'progressions.majorScale')}`;
+    const decks = [
+      ['level', t('practice.deckLevel', { level: t(`levels.${state.level}`) })],
+      ['favorites', t('practice.deckFavorites', { count: state.favorites.length })],
+      ['key', t('practice.deckKey', { key: keyLabel })]
+    ];
+    if (isPlay) decks.unshift(['due', t('practice.deckDue', { count: dueKeys().length })]);
+    const activeDeck = !isPlay && state.deckMode === 'due' ? 'level' : state.deckMode;
 
+    const keys =
+      state.deckMode === 'due' ? Object.keys(state.mastery) : getPracticeDeck().map((c) => chordKey(c.rootPc, c.qualityId));
+    const stats = Pr.deckStats(keys, state.mastery, Date.now());
+    const score = isPlay ? null : state.quizScore[state.fcMode];
+    const pct = (n) => (stats.total ? Math.round((n / stats.total) * 100) : 0);
+
+    return `
+      <div class="panel practice-deck-bar">
+        <div class="deck-selector">
+          <span class="row-label">${esc(t('practice.modeLabel'))}</span>
+          <div class="segmented-sm">
+            ${[['play', 'modePlay'], ['diagram', 'modeDiagram'], ['ear', 'modeEar']]
+              .map(([id, label]) => `<button class="seg-btn ${state.fcMode === id ? 'is-active' : ''}" data-action="set-fc-mode" data-mode="${id}">${esc(t(`practice.${label}`))}</button>`)
+              .join('')}
+          </div>
+        </div>
+        ${
+          state.fcMode === 'ear'
+            ? ''
+            : `<div class="deck-selector">
+                <span class="row-label">${esc(t('practice.deckLabel'))}</span>
+                <div class="segmented-sm deck-list">
+                  ${decks
+                    .map(([id, label]) => `<button class="seg-btn ${activeDeck === id ? 'is-active' : ''}" data-action="set-deck" data-deck="${id}">${esc(label)}</button>`)
+                    .join('')}
+                </div>
+              </div>`
+        }
+        <div class="mastery-bar-wrap ${isPlay ? '' : 'is-score'}">
+          ${
+            isPlay
+              ? `<span class="mastery-text">${esc(t('practice.masteryStats', stats))}</span>
+                 <div class="progress-track">
+                   <div class="progress-seen" style="width:${pct(stats.total - stats.fresh)}%"></div>
+                   <div class="progress-fill" style="width:${pct(stats.mastered)}%"></div>
+                 </div>`
+              : `<span class="mastery-text">${esc(t('practice.quizScore', score))}</span>`
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  function renderFlashcardStage() {
+    if (!state.flashcardCurrent) pickNextFlashcard(null);
     const fc = state.flashcardCurrent;
-    const fcVoicing = fc ? V.getBestVoicing(fc.rootPc, fc.qualityId, state.level) : null;
-    const fcName = fc ? T.formatChordName(fc.rootPc, fc.qualityId) : '';
-    const fcNote = fc ? state.notes[chordKey(fc.rootPc, fc.qualityId)] : '';
 
+    if (!fc) {
+      if (state.deckMode !== 'due' && !getPracticeDeck().length) {
+        return `<div class="panel flashcard-stage"><p class="empty-msg">${esc(t('practice.emptyDeck'))}</p></div>`;
+      }
+      const keys =
+        state.deckMode === 'due' ? Object.keys(state.mastery) : getPracticeDeck().map((c) => chordKey(c.rootPc, c.qualityId));
+      const next = Pr.deckStats(keys, state.mastery, Date.now()).nextDue;
+      return `
+        <div class="panel flashcard-stage">
+          <div class="fc-done-icon">${ic('check', 34)}</div>
+          <h2 class="panel-title">${esc(t(next ? 'practice.doneTitle' : 'practice.deckDue', { count: 0 }))}</h2>
+          <p class="fc-done-text">${esc(next ? t('practice.doneNext', { when: daysLabel(daysUntil(next)) }) : t('practice.doneNothing'))}</p>
+          <button class="btn btn-secondary" data-action="fc-practice-more">${esc(t(next ? 'practice.practiceMore' : 'practice.minuteStart'))}</button>
+        </div>
+      `;
+    }
+
+    const key = chordKey(fc.rootPc, fc.qualityId);
+    const voicing = V.getBestVoicing(fc.rootPc, fc.qualityId, state.level);
+    const note = state.notes[key] || '';
+    const entry = state.mastery[key];
+    const early = entry && entry.nextDue > Date.now();
+    const rateBtn = (rating, cls, label) => `
+      <button class="btn ${cls}" data-action="fc-rate" data-rating="${rating}">
+        <span>${label}</span>
+        ${early && rating > 0 ? '' : `<small>${esc(daysLabel(Pr.reviewDays(entry, rating)))}</small>`}
+      </button>`;
+
+    return `
+      <div class="panel flashcard-stage">
+        <div class="fc-prompt">${esc(t('practice.promptPlay'))}</div>
+        <div class="fc-chord-hero">${esc(T.formatChordName(fc.rootPc, fc.qualityId))}</div>
+        <div class="fc-sub">${esc(T.noteName(fc.rootPc))} ${esc(t(`qualities.${fc.qualityId}.name`))}</div>
+        ${
+          state.flashcardHint && !state.flashcardRevealed
+            ? `<div class="fc-hint-box">
+                <div class="with-icon">${ic('bulb', 15)} ${esc(t('practice.hintBase', { shape: t(`shapes.${voicing.shape}`), fret: voicing.minFret || 1 }))}</div>
+                ${note ? `<div>${esc(t('practice.hintNote', { note }))}</div>` : ''}
+              </div>`
+            : ''
+        }
+        ${
+          state.flashcardRevealed
+            ? `<div class="fc-reveal-box">
+                <div class="fc-diagram-wrap">
+                  ${R.renderChordDiagramSVG(voicing, { size: 'hero', displayMode: state.displayMode, leftHanded: state.leftHanded })}
+                </div>
+                <div class="fc-reveal-actions">
+                  <button class="btn btn-secondary" data-action="fc-replay">${ic('play', 14)} ${esc(t('common.playStrum'))}</button>
+                  <button class="btn btn-ghost" data-action="jump-explorer" data-root="${fc.rootPc}" data-quality="${fc.qualityId}">${esc(t('common.openInExplorer'))} ${ic('arrowUpRight', 13)}</button>
+                </div>
+                <div class="fc-rating-row">
+                  ${rateBtn(0, 'rate-again', `${ic('x', 14)} ${esc(t('practice.rateAgain'))}`)}
+                  ${rateBtn(1, 'rate-hard', `~ ${esc(t('practice.rateHard'))}`)}
+                  ${rateBtn(2, 'rate-good', `${ic('check', 14)} ${esc(t('practice.rateGood'))}`)}
+                </div>
+              </div>`
+            : `<div class="fc-cover-actions">
+                <button class="btn btn-secondary" data-action="fc-hint">${ic('bulb', 15)} ${esc(t('practice.hintBtn'))}</button>
+                <button class="btn btn-primary btn-lg" data-action="fc-reveal">${ic('eye', 16)} ${esc(t('practice.revealBtn'))}</button>
+              </div>`
+        }
+      </div>
+    `;
+  }
+
+  function renderQuizStage() {
+    if (!state.quiz || state.quiz.mode !== state.fcMode) newQuiz();
+    const quiz = state.quiz;
+    if (!quiz) return `<div class="panel flashcard-stage"><p class="empty-msg">${esc(t('practice.emptyDeck'))}</p></div>`;
+
+    const isEar = quiz.mode === 'ear';
+    const answered = quiz.picked >= 0;
+    const isAnswer = (c) => c.rootPc === quiz.answer.rootPc && c.qualityId === quiz.answer.qualityId;
+    const right = answered && isAnswer(quiz.choices[quiz.picked]);
+    const answerName = T.formatChordName(quiz.answer.rootPc, quiz.answer.qualityId);
+    const diagram = `
+      <div class="fc-diagram-wrap">
+        ${R.renderChordDiagramSVG(V.getBestVoicing(quiz.answer.rootPc, quiz.answer.qualityId, state.level), { size: 'hero', displayMode: 'fingers', leftHanded: state.leftHanded })}
+      </div>`;
+
+    return `
+      <div class="panel flashcard-stage">
+        <div class="fc-prompt">${esc(t(isEar ? 'practice.promptEar' : 'practice.promptDiagram'))}</div>
+        ${isEar ? `<div class="quiz-root">${esc(t('practice.earRoot', { root: T.noteName(quiz.answer.rootPc) }))}</div>` : ''}
+        ${isEar ? '' : diagram}
+        ${
+          isEar || answered
+            ? `<div class="fc-cover-actions">
+                <button class="btn ${isEar && !answered ? 'btn-primary btn-lg' : 'btn-secondary'}" data-action="quiz-listen">${ic('play', 14)} ${esc(t('practice.listen'))}</button>
+                <button class="btn btn-secondary" data-action="quiz-listen" data-mode="arp">${ic('arpeggio', 15)} ${esc(t('common.playArpeggio'))}</button>
+              </div>`
+            : ''
+        }
+        <div class="quiz-choices">
+          ${quiz.choices
+            .map((c, i) => {
+              const cls = !answered ? '' : isAnswer(c) ? 'is-right' : i === quiz.picked ? 'is-wrong' : '';
+              return `<button class="quiz-choice ${cls}" data-action="quiz-answer" data-idx="${i}">
+                        <strong>${esc(T.formatChordName(c.rootPc, c.qualityId))}</strong>
+                        <small>${esc(t(`qualities.${c.qualityId}.name`))}</small>
+                      </button>`;
+            })
+            .join('')}
+        </div>
+        <div class="quiz-verdict" role="status">
+          ${
+            answered
+              ? `<strong class="${right ? 'is-right' : 'is-wrong'}">${esc(right ? t('practice.quizRight') : t('practice.quizWrong', { chord: answerName }))}</strong>
+                 <span>${esc(t('practice.quizCompare'))}</span>
+                 <button class="btn btn-primary btn-lg" data-action="quiz-next">${esc(t('practice.quizNext'))}</button>`
+              : ''
+          }
+        </div>
+        ${isEar && answered ? diagram : ''}
+      </div>
+    `;
+  }
+
+  // The two chords being practised, shared by the metronome and the one-minute challenge
+  function getTransitionPair() {
     const vA = V.getBestVoicing(state.transitionA.rootPc, state.transitionA.qualityId, state.level);
     const vB = V.getBestVoicing(state.transitionB.rootPc, state.transitionB.qualityId, state.level);
-    const transAnalysis = V.analyzeTransition(vA, vB);
-    const pivotSet = new Set((transAnalysis.pivots || []).map((p) => p.stringIndex));
-    const allowedQualsA = T.QUALITIES.filter((q) => T.isLevelAllowed(q.level, state.level) || q.id === state.transitionA.qualityId);
-    const allowedQualsB = T.QUALITIES.filter((q) => T.isLevelAllowed(q.level, state.level) || q.id === state.transitionB.qualityId);
+    return { vA, vB, analysis: V.analyzeTransition(vA, vB) };
+  }
 
+  function pairLabel(key) {
+    return key
+      .split('|')
+      .map((k) => {
+        const c = parseChordKey(k);
+        return T.formatChordName(c.rootPc, c.qualityId);
+      })
+      .join(' ↔ ');
+  }
+
+  function currentPairKey() {
+    const [a, b] = [state.transitionA, state.transitionB].map((c) => chordKey(c.rootPc, c.qualityId));
+    return Pr.pairKey(a, b);
+  }
+
+  function renderTransitionPair(compact) {
+    const { vA, vB, analysis } = getTransitionPair();
+    const pivotSet = new Set((analysis.pivots || []).map((p) => p.stringIndex));
+
+    const card = (slot, barIdx, voicing) => {
+      const chord = slot === 'A' ? state.transitionA : state.transitionB;
+      const qualities = T.QUALITIES.filter((q) => T.isLevelAllowed(q.level, state.level) || q.id === chord.qualityId);
+      return `
+        <div class="trans-card ${state.transitionBar === barIdx ? 'is-playing' : ''}" data-trans-card="${barIdx}">
+          ${
+            compact
+              ? ''
+              : `<div class="trans-selects">
+                  <span class="row-label">${esc(t(`practice.chord${slot}`))}</span>
+                  <select class="select-sm" data-action="set-trans-chord" data-slot="${slot}" data-field="rootPc" aria-label="${esc(t(`practice.chord${slot}`))}">
+                    ${T.NOTES.map((n, pc) => `<option value="${pc}" ${pc === chord.rootPc ? 'selected' : ''}>${n}</option>`).join('')}
+                  </select>
+                  <select class="select-sm" data-action="set-trans-chord" data-slot="${slot}" data-field="qualityId" aria-label="${esc(t(`practice.chord${slot}`))}">
+                    ${qualities.map((q) => `<option value="${q.id}" ${q.id === chord.qualityId ? 'selected' : ''}>${esc(t(`qualities.${q.id}.short`))}</option>`).join('')}
+                  </select>
+                </div>`
+          }
+          <div class="trans-chord-name">${esc(T.formatChordName(chord.rootPc, chord.qualityId))}</div>
+          <div class="trans-diagram" data-action="audition-trans" data-slot="${slot}">
+            ${R.renderChordDiagramSVG(voicing, { size: 'hero', displayMode: state.displayMode, leftHanded: state.leftHanded, pivotStrings: pivotSet })}
+          </div>
+        </div>`;
+    };
+
+    return `
+      <div class="transition-pair ${compact ? 'is-compact' : ''}">
+        ${card('A', 0, vA)}
+        ${
+          compact
+            ? ''
+            : `<div class="trans-middle">
+                <button class="btn btn-ghost" data-action="swap-trans" title="${esc(t('practice.swapChords'))}">${ic('swap', 16)}</button>
+                <div class="trans-pivot-box type-${analysis.type}">
+                  <div class="tpb-title">${esc(t('practice.pivotAnalysis'))}</div>
+                  <p>${esc(formatPivotText(analysis))}</p>
+                </div>
+              </div>`
+        }
+        ${card('B', 1, vB)}
+      </div>
+    `;
+  }
+
+  function renderTransitionStage() {
+    return `
+      <div class="panel transition-stage">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">${esc(t('practice.transitionTitle'))}</h2>
+            <p class="panel-sub">${esc(t('practice.transitionDesc'))}</p>
+          </div>
+          <div class="prog-playback-controls">
+            <label class="bpm-control">
+              <span>${state.transitionBpm} ${esc(t('common.bpm'))}</span>
+              <input type="range" min="48" max="${TRANS_BPM_MAX}" value="${state.transitionBpm}" data-action="set-trans-bpm" aria-label="${esc(t('common.bpm'))}"/>
+            </label>
+            <select class="select-sm" data-action="set-trans-beats" aria-label="${esc(t('practice.beatsPerChord'))}">
+              ${[2, 4, 8]
+                .map((b) => `<option value="${b}" ${state.transitionBeats === b ? 'selected' : ''}>${b} ${esc(t('practice.beatsPerChord'))}</option>`)
+                .join('')}
+            </select>
+            <select class="select-sm" data-action="set-trans-ramp" aria-label="${esc(t('practice.rampLabel'))}">
+              ${TRANS_RAMPS.map((n) => `<option value="${n}" ${state.transitionRamp === n ? 'selected' : ''}>${esc(n ? t('practice.rampOn', { n }) : t('practice.rampOff'))}</option>`).join('')}
+            </select>
+            <label class="toggle-chip ${state.transitionCountIn ? 'is-on' : ''}">
+              <input type="checkbox" data-action="toggle-trans-countin" ${state.transitionCountIn ? 'checked' : ''}/>
+              <span>${esc(t('common.countIn'))}</span>
+            </label>
+            <button id="metroPlayBtn" class="btn btn-primary ${A.isPlaying() ? 'is-active' : ''}" data-action="toggle-metronome">
+              ${ic(A.isPlaying() ? 'stop' : 'play', 14)} ${esc(t(A.isPlaying() ? 'practice.stopMetronome' : 'practice.startMetronome'))}
+            </button>
+          </div>
+        </div>
+        <div class="beat-dots-row">
+          ${Array.from({ length: state.transitionBeats })
+            .map((_, i) => `<span class="beat-dot ${i === 0 ? 'is-accent' : ''} ${state.transitionBeat === i ? 'is-lit' : ''}" data-beat-dot="${i}">${i + 1}</span>`)
+            .join('')}
+        </div>
+        ${renderTransitionPair(false)}
+      </div>
+    `;
+  }
+
+  function renderMinuteStage() {
+    const { phase, count } = state.minute;
+    const running = phase === 'count' || phase === 'run';
+    const pair = currentPairKey();
+    const record = state.minuteRecords[pair];
+    const same = pair.split('|')[0] === pair.split('|')[1];
+    const bars = record
+      ? `<div class="minute-history" aria-hidden="true">
+          ${record.runs.map((r) => `<i class="${r.n === record.best ? 'is-best' : ''}" style="height:${Math.max(8, Math.round((r.n / Math.max(1, record.best)) * 100))}%"></i>`).join('')}
+        </div>`
+      : '';
+
+    let controls = '';
+    if (phase === 'enter') {
+      controls = `
+        <label class="minute-ask" for="minuteCount">${esc(t('practice.minuteAsk'))}</label>
+        <div class="minute-stepper">
+          <button class="btn btn-secondary" data-action="minute-step" data-delta="-1" aria-label="-1">−</button>
+          <input id="minuteCount" type="number" inputmode="numeric" min="0" max="${Pr.MINUTE_MAX}" value="${count || ''}" placeholder="0"/>
+          <button class="btn btn-secondary" data-action="minute-step" data-delta="1" aria-label="+1">+</button>
+        </div>
+        <div class="fc-cover-actions">
+          <button class="btn btn-ghost" data-action="minute-discard">${esc(t('practice.minuteDiscard'))}</button>
+          <button class="btn btn-primary" data-action="minute-save">${ic('check', 14)} ${esc(t('practice.minuteSave'))}</button>
+        </div>`;
+    } else if (running) {
+      controls = `
+        <button class="btn btn-secondary minute-tap" data-action="minute-tap" ${phase === 'count' ? 'disabled' : ''}>
+          ${esc(t('practice.minuteTap'))} <strong data-minute-count>${count}</strong>
+        </button>
+        <p class="minute-note">${esc(t('practice.minuteTapHint'))}</p>
+        <button class="btn btn-ghost" data-action="minute-stop">${ic('stop', 14)} ${esc(t('common.stop'))}</button>`;
+    } else {
+      controls = `
+        <div class="minute-record">${esc(record ? t('practice.minuteRecord', { n: record.best }) : t('practice.minuteNoRecord'))}</div>
+        ${bars}
+        <button class="btn btn-primary btn-lg" data-action="minute-start" ${same ? 'disabled' : ''}>${ic('play', 15)} ${esc(t('practice.minuteStart'))}</button>
+        <p class="minute-note">${esc(t(same ? 'practice.minuteSameChord' : 'practice.minuteGoal'))}</p>`;
+    }
+
+    const pairRow = (key) => {
+      const rec = state.minuteRecords[key];
+      return `
+        <span class="pair-chip ${key === pair ? 'is-active' : ''}">
+          <button data-action="pick-pair" data-pair="${esc(key)}">
+            <strong>${esc(pairLabel(key))}</strong>${rec ? `<small>${rec.best}</small>` : ''}
+          </button>
+          ${rec ? `<button class="pair-del" data-action="remove-pair-record" data-pair="${esc(key)}" title="${esc(t('common.remove'))}" aria-label="${esc(t('common.remove'))} ${esc(pairLabel(key))}">${ic('x', 12)}</button>` : ''}
+        </span>`;
+    };
+    const known = Object.keys(state.minuteRecords).sort((x, y) => state.minuteRecords[x].best - state.minuteRecords[y].best);
+    const suggested = Pr.SUGGESTED_PAIRS[state.level].filter((k) => !state.minuteRecords[k]);
+
+    return `
+      <div class="panel minute-stage">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">${esc(t('practice.minuteTitle'))}</h2>
+            <p class="panel-sub">${esc(t('practice.minuteDesc'))}</p>
+          </div>
+        </div>
+        <div class="minute-layout ${running ? 'is-running' : ''}">
+          <div class="minute-main">
+            ${
+              phase === 'enter'
+                ? ''
+                : `<div class="minute-clock" data-minute-clock>
+                    <div>
+                      <strong data-minute-time>${phase === 'idle' ? 60 : minuteSecondsLeft()}</strong>
+                      <small data-minute-label>${esc(t(phase === 'count' ? 'practice.minuteReady' : 'practice.minuteSeconds'))}</small>
+                    </div>
+                  </div>`
+            }
+            ${controls}
+          </div>
+          ${renderTransitionPair(running || phase === 'enter')}
+        </div>
+      </div>
+      ${
+        running || phase === 'enter'
+          ? ''
+          : `<div class="panel">
+              ${known.length ? `<h3 class="row-label">${esc(t('practice.minutePairs'))}</h3><div class="pair-list">${known.map(pairRow).join('')}</div>` : ''}
+              ${suggested.length ? `<h3 class="row-label">${esc(t('practice.minuteSuggested'))}</h3><div class="pair-list">${suggested.map(pairRow).join('')}</div>` : ''}
+            </div>`
+      }
+    `;
+  }
+
+  // One-minute challenge: 3 seconds to get ready, 60 to play, then the player types the count (both hands are busy)
+  let minuteTimer = null;
+  function minuteSecondsLeft() {
+    const m = state.minute;
+    const until = m.phase === 'count' ? m.startsAt : m.endsAt;
+    return Math.max(0, Math.ceil((until - Date.now()) / 1000));
+  }
+
+  function startMinute() {
+    stopAudioAndResetIndicators();
+    const startsAt = Date.now() + 3000;
+    state.minute = { phase: 'count', count: 0, pair: currentPairKey(), startsAt, endsAt: startsAt + 60000 };
+    A.scheduleClicks([
+      { at: 0 }, { at: 1 }, { at: 2 }, { at: 3, accent: true },
+      { at: 63, accent: true }, { at: 63.18, accent: true }, { at: 63.36, accent: true }
+    ]);
+    keepScreenOn(true);
+    minuteTimer = setInterval(tickMinute, 100);
+    render();
+    const clock = document.querySelector('.minute-stage');
+    if (clock) clock.scrollIntoView({ block: 'nearest' });
+  }
+
+  function tickMinute() {
+    const m = state.minute;
+    const now = Date.now();
+    if (m.phase === 'count' && now >= m.startsAt) {
+      m.phase = 'run';
+      render();
+    } else if (m.phase === 'run' && now >= m.endsAt) {
+      m.phase = 'enter';
+      clearInterval(minuteTimer);
+      keepScreenOn(false);
+      render();
+    }
+    const time = document.querySelector('[data-minute-time]');
+    if (time && m.phase !== 'enter') time.textContent = minuteSecondsLeft();
+    const clock = document.querySelector('[data-minute-clock]');
+    if (clock) clock.style.setProperty('--left', m.phase === 'run' ? Math.max(0, (m.endsAt - now) / 60000) : 1);
+  }
+
+  function cancelMinute() {
+    if (state.minute.phase !== 'count' && state.minute.phase !== 'run') return;
+    clearInterval(minuteTimer);
+    keepScreenOn(false);
+    state.minute = { phase: 'idle', count: 0 };
+  }
+
+  function tapMinute() {
+    if (state.minute.phase !== 'run') return;
+    state.minute.count = Math.min(Pr.MINUTE_MAX, state.minute.count + 1);
+    const el = document.querySelector('[data-minute-count]');
+    if (el) el.textContent = state.minute.count;
+  }
+
+  function saveMinute() {
+    const input = document.getElementById('minuteCount');
+    const n = Math.max(0, Math.min(Pr.MINUTE_MAX, Math.round(Number(input && input.value)) || 0));
+    const { pair } = state.minute;
+    state.minute = { phase: 'idle', count: 0 };
+    if (n > 0) {
+      const before = state.minuteRecords[pair];
+      state.minuteRecords[pair] = Pr.addMinuteRun(before, n, Date.now());
+      savePersistedState();
+      showToast(
+        !before || n > before.best ? t('practice.minuteNewRecord', { n }) : t('practice.minuteSaved', { n, best: before.best }),
+        { long: true }
+      );
+    }
+    render();
+  }
+
+  function renderPracticeView() {
+    const tabs = [
+      ['flashcards', 'cards', 'practice.flashcardTab'],
+      ['transitions', 'metronome', 'practice.transitionTab'],
+      ['minute', 'timer', 'practice.minuteTab']
+    ];
+    const body =
+      state.practiceSubTab === 'transitions'
+        ? renderTransitionStage()
+        : state.practiceSubTab === 'minute'
+          ? renderMinuteStage()
+          : renderDeckBarAndStage();
     return `
       <section class="view-practice">
         <div class="subtab-bar">
-          <button class="subtab-btn ${state.practiceSubTab === 'flashcards' ? 'is-active' : ''}" data-action="set-practice-subtab" data-subtab="flashcards">
-            ${ic('cards', 16)} ${esc(t('practice.flashcardTab'))}
-          </button>
-          <button class="subtab-btn ${state.practiceSubTab === 'transitions' ? 'is-active' : ''}" data-action="set-practice-subtab" data-subtab="transitions">
-            ${ic('metronome', 16)} ${esc(t('practice.transitionTab'))}
-          </button>
+          ${tabs
+            .map(
+              ([id, icon, label]) => `
+            <button class="subtab-btn ${state.practiceSubTab === id ? 'is-active' : ''}" data-action="set-practice-subtab" data-subtab="${id}">
+              ${ic(icon, 16)} ${esc(t(label))}
+            </button>`
+            )
+            .join('')}
         </div>
-
-        ${
-          state.practiceSubTab === 'flashcards'
-            ? `
-            <div class="panel practice-deck-bar">
-              <div class="deck-selector">
-                <span class="row-label">${esc(t('practice.deckLabel'))}</span>
-                <div class="segmented-sm">
-                  <button class="seg-btn ${state.deckMode === 'level' ? 'is-active' : ''}" data-action="set-deck" data-deck="level">
-                    ${esc(t('practice.deckLevel', { level: t(`levels.${state.level}`) }))}
-                  </button>
-                  <button class="seg-btn ${state.deckMode === 'favorites' ? 'is-active' : ''}" data-action="set-deck" data-deck="favorites">
-                    ${esc(t('practice.deckFavorites', { count: state.favorites.length }))}
-                  </button>
-                  <button class="seg-btn ${state.deckMode === 'key' ? 'is-active' : ''}" data-action="set-deck" data-deck="key">
-                    ${esc(t('practice.deckKey', { key: keyLabel }))}
-                  </button>
-                </div>
-              </div>
-              <div class="mastery-bar-wrap">
-                <span class="mastery-text">${esc(t('practice.masteryStats', { mastered: masteredCount, total: deck.length }))}</span>
-                <div class="progress-track">
-                  <div class="progress-fill" style="width:${deck.length ? Math.round((masteredCount / deck.length) * 100) : 0}%"></div>
-                </div>
-              </div>
-            </div>
-
-            <div class="panel flashcard-stage">
-              ${
-                !fc || !fcVoicing
-                  ? `<p class="empty-msg">${esc(t('practice.emptyDeck'))}</p>`
-                  : `
-                  <div class="fc-prompt">${esc(t('practice.promptPlay'))}</div>
-                  <div class="fc-chord-hero">${esc(fcName)}</div>
-                  <div class="fc-sub">${esc(T.noteName(fc.rootPc))} ${esc(t(`qualities.${fc.qualityId}.name`))}</div>
-
-                  ${
-                    state.flashcardHint && !state.flashcardRevealed
-                      ? `<div class="fc-hint-box">
-                          <div class="with-icon">${ic('bulb', 15)} ${esc(t('practice.hintBase', { shape: t(`shapes.${fcVoicing.shape}`), fret: fcVoicing.minFret || 1 }))}</div>
-                          ${fcNote ? `<div>${esc(t('practice.hintNote', { note: fcNote }))}</div>` : ''}
-                        </div>`
-                      : ''
-                  }
-
-                  ${
-                    state.flashcardRevealed
-                      ? `
-                      <div class="fc-reveal-box">
-                        <div class="fc-diagram-wrap">
-                          ${R.renderChordDiagramSVG(fcVoicing, { size: 'hero', displayMode: state.displayMode, leftHanded: state.leftHanded })}
-                        </div>
-                        <div class="fc-reveal-actions">
-                          <button class="btn btn-secondary" data-action="fc-replay">${ic('play', 14)} ${esc(t('common.playStrum'))}</button>
-                          <button class="btn btn-ghost" data-action="jump-explorer" data-root="${fc.rootPc}" data-quality="${fc.qualityId}">${esc(t('common.openInExplorer'))} ${ic('arrowUpRight', 13)}</button>
-                        </div>
-                        <div class="fc-rating-row">
-                          <button class="btn rate-again" data-action="fc-rate" data-rating="0">${ic('x', 14)} ${esc(t('practice.rateAgain'))}</button>
-                          <button class="btn rate-hard" data-action="fc-rate" data-rating="1">~ ${esc(t('practice.rateHard'))}</button>
-                          <button class="btn rate-good" data-action="fc-rate" data-rating="2">${ic('check', 14)} ${esc(t('practice.rateGood'))}</button>
-                        </div>
-                      </div>
-                      `
-                      : `
-                      <div class="fc-cover-actions">
-                        <button class="btn btn-secondary" data-action="fc-hint">${ic('bulb', 15)} ${esc(t('practice.hintBtn'))}</button>
-                        <button class="btn btn-primary btn-lg" data-action="fc-reveal">${ic('eye', 16)} ${esc(t('practice.revealBtn'))}</button>
-                      </div>
-                      `
-                  }
-                `
-              }
-            </div>
-            `
-            : `
-            <div class="panel transition-stage">
-              <div class="panel-header">
-                <div>
-                  <h2 class="panel-title">${esc(t('practice.transitionTitle'))}</h2>
-                  <p class="panel-sub">${esc(t('practice.transitionDesc'))}</p>
-                </div>
-                <div class="prog-playback-controls">
-                  <label class="bpm-control">
-                    <span>${state.transitionBpm} ${esc(t('common.bpm'))}</span>
-                    <input type="range" min="48" max="140" value="${state.transitionBpm}" data-action="set-trans-bpm"/>
-                  </label>
-                  <select class="select-sm" data-action="set-trans-beats" aria-label="${esc(t('practice.beatsPerChord'))}">
-                    ${[2, 4, 8]
-                      .map((b) => `<option value="${b}" ${state.transitionBeats === b ? 'selected' : ''}>${b} ${esc(t('practice.beatsPerChord'))}</option>`)
-                      .join('')}
-                  </select>
-                  <button id="metroPlayBtn" class="btn btn-primary ${A.isPlaying() ? 'is-active' : ''}" data-action="toggle-metronome">
-                    ${ic(A.isPlaying() ? 'stop' : 'play', 14)} ${esc(t(A.isPlaying() ? 'practice.stopMetronome' : 'practice.startMetronome'))}
-                  </button>
-                </div>
-              </div>
-
-              <div class="beat-dots-row">
-                ${Array.from({ length: state.transitionBeats })
-                  .map((_, i) => `<span class="beat-dot ${i === 0 ? 'is-accent' : ''} ${state.transitionBeat === i ? 'is-lit' : ''}" data-beat-dot="${i}">${i + 1}</span>`)
-                  .join('')}
-              </div>
-
-              <div class="transition-pair">
-                <div class="trans-card ${state.transitionBar === 0 ? 'is-playing' : ''}" data-trans-card="0">
-                  <div class="trans-selects">
-                    <span class="row-label">${esc(t('practice.chordA'))}</span>
-                    <select class="select-sm" data-action="set-trans-chord" data-slot="A" data-field="rootPc">
-                      ${T.NOTES.map((n, pc) => `<option value="${pc}" ${pc === state.transitionA.rootPc ? 'selected' : ''}>${n}</option>`).join('')}
-                    </select>
-                    <select class="select-sm" data-action="set-trans-chord" data-slot="A" data-field="qualityId">
-                      ${allowedQualsA.map((q) => `<option value="${q.id}" ${q.id === state.transitionA.qualityId ? 'selected' : ''}>${esc(t(`qualities.${q.id}.short`))}</option>`).join('')}
-                    </select>
-                  </div>
-                  <div class="trans-chord-name">${esc(T.formatChordName(state.transitionA.rootPc, state.transitionA.qualityId))}</div>
-                  <div class="trans-diagram" data-action="audition-trans" data-slot="A">
-                    ${R.renderChordDiagramSVG(vA, { size: 'hero', displayMode: state.displayMode, leftHanded: state.leftHanded, pivotStrings: pivotSet })}
-                  </div>
-                </div>
-
-                <div class="trans-middle">
-                  <button class="btn btn-ghost" data-action="swap-trans" title="${esc(t('practice.swapChords'))}">${ic('swap', 16)}</button>
-                  <div class="trans-pivot-box type-${transAnalysis.type}">
-                    <div class="tpb-title">${esc(t('practice.pivotAnalysis'))}</div>
-                    <p>${esc(formatPivotText(transAnalysis))}</p>
-                  </div>
-                </div>
-
-                <div class="trans-card ${state.transitionBar === 1 ? 'is-playing' : ''}" data-trans-card="1">
-                  <div class="trans-selects">
-                    <span class="row-label">${esc(t('practice.chordB'))}</span>
-                    <select class="select-sm" data-action="set-trans-chord" data-slot="B" data-field="rootPc">
-                      ${T.NOTES.map((n, pc) => `<option value="${pc}" ${pc === state.transitionB.rootPc ? 'selected' : ''}>${n}</option>`).join('')}
-                    </select>
-                    <select class="select-sm" data-action="set-trans-chord" data-slot="B" data-field="qualityId">
-                      ${allowedQualsB.map((q) => `<option value="${q.id}" ${q.id === state.transitionB.qualityId ? 'selected' : ''}>${esc(t(`qualities.${q.id}.short`))}</option>`).join('')}
-                    </select>
-                  </div>
-                  <div class="trans-chord-name">${esc(T.formatChordName(state.transitionB.rootPc, state.transitionB.qualityId))}</div>
-                  <div class="trans-diagram" data-action="audition-trans" data-slot="B">
-                    ${R.renderChordDiagramSVG(vB, { size: 'hero', displayMode: state.displayMode, leftHanded: state.leftHanded, pivotStrings: pivotSet })}
-                  </div>
-                </div>
-              </div>
-            </div>
-            `
-        }
+        ${body}
       </section>
     `;
+  }
+
+  function renderDeckBarAndStage() {
+    // The stage picks the card or the question: build it first, the bar then shows up-to-date figures
+    const stage = state.fcMode === 'play' ? renderFlashcardStage() : renderQuizStage();
+    return renderDeckBar() + stage;
   }
 
   // =========================================================
   // TAB 5: PERSONAL NOTEBOOK
   // =========================================================
+  function savedProgressionMeta(sp) {
+    const parts = [
+      keyName(sp.keyRootPc, sp.keyMode)
+    ];
+    if (sp.capo) parts.push(`${t('common.capo')} ${sp.capo}`);
+    if (sp.bpm) parts.push(`${sp.bpm} ${t('common.bpm')}`);
+    if (sp.pattern) parts.push(t(`progressions.patterns.${sp.pattern}`));
+    return parts.join(' · ');
+  }
+
   function renderNotebookView() {
     return `
       <section class="view-notebook">
@@ -1616,6 +2540,7 @@
               <p class="panel-sub">${esc(t('notebook.subtitle'))}</p>
             </div>
             <div class="notebook-io">
+              ${state.favorites.length + state.savedProgressions.length > 0 ? `<button class="btn btn-secondary" data-action="print">${ic('printer', 15)} ${esc(t('common.print'))}</button>` : ''}
               <button class="btn btn-secondary" data-action="export-notebook">${ic('download', 15)} ${esc(t('notebook.exportBtn'))}</button>
               <label class="btn btn-secondary file-btn">
                 ${ic('upload', 15)} ${esc(t('notebook.importBtn'))}
@@ -1638,7 +2563,7 @@
                       const v = V.getBestVoicing(rootPc, qualityId, state.level);
                       const note = state.notes[key] || '';
                       const m = state.mastery[key];
-                      const mastered = m && m.level >= 2;
+                      const mastered = m && m.level >= Pr.MASTERED_LEVEL;
                       return `
                         <div class="fav-card">
                           <div class="fav-top">
@@ -1674,14 +2599,16 @@
                       (sp) => `
                     <div class="saved-prog-row">
                       <div>
-                        <div class="sp-title">${esc(sp.title)}</div>
+                        <div class="sp-title">${esc(sp.title || t('progressions.builderTitle'))}</div>
+                        <div class="sp-meta">${esc(savedProgressionMeta(sp))}</div>
                         <div class="sp-chords">
-                          ${sp.steps.map((s) => `<span class="pc-chord-pill">${esc(T.formatChordName(s.rootPc, s.qualityId))}</span>`).join('')}
+                          ${sp.steps.map((s) => `<span class="pc-chord-pill">${esc(T.formatChordName(s.rootPc, s.qualityId))}${beatsMark(s)}</span>`).join('')}
                         </div>
                       </div>
                       <div class="sp-actions">
                         <button class="btn btn-sm btn-primary" data-action="load-saved-prog" data-id="${esc(sp.id)}">${esc(t('notebook.loadInProgressions'))}</button>
-                        <button class="btn btn-sm btn-ghost" data-action="delete-saved-prog" data-id="${esc(sp.id)}">${ic('x', 13)}</button>
+                        <button class="btn btn-sm btn-ghost" data-action="share-saved-prog" data-id="${esc(sp.id)}" title="${esc(t('common.share'))}" aria-label="${esc(t('common.share'))}">${ic('link', 14)}</button>
+                        <button class="btn btn-sm btn-ghost" data-action="delete-saved-prog" data-id="${esc(sp.id)}" title="${esc(t('common.remove'))}" aria-label="${esc(t('common.remove'))}">${ic('x', 13)}</button>
                       </div>
                     </div>
                   `
@@ -1695,9 +2622,227 @@
   }
 
   // =========================================================
+  // PRINTING: a sheet made for paper, not a copy of the screen (print button, or Ctrl+P)
+  // =========================================================
+  function keyName(pc, mode) {
+    return `${T.noteName(pc, T.preferFlatForKey(pc, mode))} ${t(mode === 'minor' ? 'progressions.minorScale' : 'progressions.majorScale')}`;
+  }
+
+  function printMeta(suite, barLength) {
+    const { keyRootPc, keyMode, capo } = suite;
+    const key = keyName(keyRootPc, keyMode);
+    return [
+      capo ? t('progressions.capoActiveBadge', { capo, shapeKey: keyName(T.normalizePc(keyRootPc - capo), keyMode), key }) : key,
+      `${barLength}/4`,
+      suite.bpm ? `${suite.bpm} ${t('common.bpm')}` : '',
+      suite.pattern ? t(`progressions.patterns.${suite.pattern}`) : ''
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  }
+
+  // Four bars per line; "%" repeats the chord of the bar before
+  function printChart(steps, barLength) {
+    const emptyBeats = (bar) => barLength - bar.reduce((sum, part) => sum + part.beats, 0); // unfinished last bar
+    return `
+      <div class="ps-chart">
+        ${P.layoutBars(steps, barLength)
+          .map(
+            (bar) => `
+          <div class="ps-bar">
+            ${bar
+              .map(
+                (part) => `
+              <div class="ps-part is-beats-${part.beats}">
+                ${part.held ? '<span class="ps-held">%</span>' : `<strong>${esc(steps[part.step].name)}</strong><small>${esc(steps[part.step].roman || '')}</small>`}
+              </div>`
+              )
+              .join('')}
+            ${emptyBeats(bar) ? `<div class="ps-part is-beats-${emptyBeats(bar)}"></div>` : ''}
+          </div>`
+          )
+          .join('')}
+      </div>`;
+  }
+
+  function printShapes(shapes) {
+    return `
+      <div class="ps-shapes">
+        ${shapes
+          .map(
+            (s) => `
+          <figure class="ps-shape">
+            <figcaption><strong>${esc(s.name)}</strong>${s.label ? `<small>${esc(s.label)}</small>` : ''}</figcaption>
+            ${R.renderChordDiagramSVG(s.voicing, { size: 'card', leftHanded: state.leftHanded })}
+            ${s.note ? `<p>${esc(s.note)}</p>` : ''}
+          </figure>`
+          )
+          .join('')}
+      </div>
+      <p class="ps-fingers">${[1, 2, 3, 4].map((f) => `<strong>${f}</strong> ${esc(t(`explorer.fingerNames.f${f}`))}`).join(' &nbsp; ')}</p>`;
+  }
+
+  function printTitle(title, meta) {
+    return `
+      <header class="ps-head">
+        <h1>${esc(title)}</h1>
+        <span class="ps-brand">FretAtlas</span>
+      </header>
+      ${meta ? `<p class="ps-meta">${esc(meta)}</p>` : ''}`;
+  }
+
+  // { title, html } for the current screen, or null when there is no sheet for it
+  function getPrintSheet() {
+    if (state.tab === 'explorer') {
+      const { list } = getActiveExplorerVoicings();
+      const title = T.formatChordName(state.rootPc, state.qualityId);
+      const notes = T.getChordNotes(state.rootPc, state.qualityId).map((n) => `${n.name} (${n.label})`);
+      const own = state.notes[chordKey(state.rootPc, state.qualityId)];
+      const shapes = list.map((voicing) => ({
+        name: voicing.minFret === 0 ? t('common.open') : `${t('common.fret')} ${voicing.minFret}`,
+        label: t(`shapes.${voicing.shape}`),
+        voicing
+      }));
+      return {
+        title,
+        html: `${printTitle(`${title} — ${T.noteName(state.rootPc)} ${t(`qualities.${state.qualityId}.name`)}`, notes.join(' · '))}
+          ${own ? `<p class="ps-note">${esc(own)}</p>` : ''}
+          ${printShapes(shapes)}`
+      };
+    }
+
+    if (state.tab === 'progressions') {
+      const active = getActiveProgressionData();
+      const steps = active.steps.map((s) => ({ name: state.capo > 0 ? s.shapeName : s.soundingName, roman: s.roman, beats: s.beats, voicing: s.voicing }));
+      const seen = new Set();
+      const shapes = steps.filter((s) => {
+        const id = `${s.name} ${V.fretsCode(s.voicing.frets)}`;
+        return !seen.has(id) && seen.add(id);
+      });
+      return {
+        title: active.title,
+        html: `${printTitle(active.title, printMeta(state, active.barLength))}
+          ${renderPatternBeatStrip(state.pattern, active.barLength)}
+          ${printChart(steps, active.barLength)}
+          ${printShapes(shapes)}`
+      };
+    }
+
+    if (state.tab === 'notebook') {
+      const favorites = state.favorites.map((key) => {
+        const { rootPc, qualityId } = parseChordKey(key);
+        return { name: T.formatChordName(rootPc, qualityId), voicing: V.getBestVoicing(rootPc, qualityId, state.level), note: state.notes[key] };
+      });
+      const suites = state.savedProgressions.map((sp) => {
+        const capo = sp.capo || 0;
+        const flat = T.preferFlatForKey(T.normalizePc(sp.keyRootPc - capo), sp.keyMode);
+        const { barLength } = A.buildLoopTimeline(sp.steps, P.STRUM_PATTERNS.folk);
+        const steps = sp.steps.map((s) => ({
+          name: T.formatChordName(T.normalizePc(s.rootPc - capo), s.qualityId, flat),
+          roman: T.describeDegree(s.rootPc, s.qualityId, sp.keyRootPc, sp.keyMode).roman,
+          beats: s.beats
+        }));
+        return `
+          <section class="ps-suite">
+            <h2>${esc(sp.title || t('progressions.builderTitle'))}</h2>
+            <p class="ps-meta">${esc(printMeta(sp, barLength))}</p>
+            ${printChart(steps, barLength)}
+          </section>`;
+      });
+      return {
+        title: t('notebook.title'),
+        html: `${printTitle(t('notebook.title'))}
+          ${favorites.length ? `<h2>${esc(t('notebook.favoritesTitle'))}</h2>${printShapes(favorites)}` : ''}
+          ${suites.join('')}`
+      };
+    }
+    return null;
+  }
+
+  // The sheet is written just before the browser lays out the pages
+  function setUpPrinting() {
+    const screenTitle = document.title;
+    global.addEventListener('beforeprint', () => {
+      let el = document.getElementById('printSheet');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'printSheet';
+        el.className = 'print-sheet';
+        document.body.appendChild(el);
+      }
+      const sheet = getPrintSheet();
+      el.innerHTML = sheet ? sheet.html : '';
+      document.body.classList.toggle('has-print-sheet', !!sheet);
+      // Also the name proposed for a PDF
+      if (sheet) document.title = `${sheet.title} — FretAtlas`;
+      document.documentElement.setAttribute('data-theme', 'light');
+    });
+    global.addEventListener('afterprint', () => {
+      document.title = screenTitle;
+      applyTheme();
+    });
+  }
+
+  // =========================================================
   // MASTER RENDER
   // =========================================================
+  // A full re-render replaces the DOM: carry over sideways scroll (neck, timeline) and keyboard focus
+  let lastRenderedView = '';
+  let keyboardNav = false; // true once Tab is used, false again at the next click or touch
+  function captureUiPosition(view) {
+    if (view !== lastRenderedView) return () => {};
+    const scrollers = ['.fretboard-scroll', '.prog-timeline', '.quality-strip', '.voicings-grid']
+      .map((sel) => ({ sel, el: document.querySelector(sel) }))
+      .filter((x) => x.el)
+      .map((x) => ({ sel: x.sel, left: x.el.scrollLeft }));
+    const active = document.activeElement;
+    // Only for keyboard users: after a mouse click, Space must keep playing the chord
+    const keyboardFocus = keyboardNav && active && active.matches && active.matches('[data-action]');
+    const focusData = keyboardFocus ? JSON.stringify(active.dataset) : null;
+    return () => {
+      scrollers.forEach(({ sel, left }) => {
+        const el = document.querySelector(sel);
+        if (el) el.scrollLeft = left;
+      });
+      if (focusData) {
+        const same = Array.from(document.querySelectorAll('[data-action]')).find(
+          (el) => el.getClientRects().length > 0 && JSON.stringify(el.dataset) === focusData
+        );
+        if (same) same.focus({ preventScroll: true });
+      }
+    };
+  }
+
+  // On phones the search sits under the chord: after a search, come back up to the chord it found
+  function revealChordCard() {
+    const card = document.querySelector('.hero-chord-card');
+    const header = document.getElementById('appHeader');
+    if (card && header && card.getBoundingClientRect().top < header.getBoundingClientRect().bottom) card.scrollIntoView({ block: 'start' });
+  }
+
+  // In strips that scroll sideways (phones), bring the active item into view
+  let lastShownVoicing = '';
+  function revealActiveItems() {
+    if (state.tab !== 'explorer') return;
+    const reveal = (boxSel, itemSel) => {
+      const box = document.querySelector(boxSel);
+      const item = box && box.scrollWidth > box.clientWidth + 1 ? box.querySelector(itemSel) : null;
+      if (!item) return;
+      const b = box.getBoundingClientRect();
+      const i = item.getBoundingClientRect();
+      if (i.left < b.left || i.right > b.right) box.scrollLeft += i.left + i.width / 2 - (b.left + b.width / 2);
+    };
+    reveal('.quality-strip', '.is-active');
+    reveal('.voicings-grid', '.is-selected');
+    // The neck follows the hand only when the shape changes, so a manual scroll is never undone
+    const shown = `${state.rootPc}:${state.qualityId}:${state.voicingIdx}:${state.level}`;
+    if (shown !== lastShownVoicing) reveal('.fretboard-scroll', '.fb-active-zone');
+    lastShownVoicing = shown;
+  }
+
   function render() {
+    const view = `${state.tab}:${state.stageMode}:${state.practiceSubTab}`;
+    const restoreUiPosition = captureUiPosition(view);
     applyTheme();
     renderHeader();
 
@@ -1711,6 +2856,21 @@
     else if (state.tab === 'notebook') main.innerHTML = renderNotebookView();
 
     bindDynamicInputs();
+    restoreUiPosition();
+    revealActiveItems();
+    // A new tab opens at its top, not at the scroll position of the previous one
+    if (lastRenderedView && lastRenderedView.split(':')[0] !== state.tab) global.scrollTo(0, 0);
+    lastRenderedView = view;
+    syncAddress();
+  }
+
+  // What the atlas cannot show exactly as typed: unknown chord or slash bass
+  function searchNote(parsed, query) {
+    if (!parsed) return '';
+    const chord = T.formatChordName(parsed.rootPc, parsed.qualityId);
+    if (parsed.unknown) return t('common.searchUnknown', { query: query.trim(), chord });
+    if (parsed.slashBass) return t('common.searchSlash', { chord, bass: parsed.slashBass });
+    return '';
   }
 
   function updateSearchDropdown(query) {
@@ -1723,17 +2883,13 @@
       return;
     }
 
-    const parsed = T.parseChordQuery(clean);
-    const candidates = [];
-    if (parsed) {
-      candidates.push({ rootPc: parsed.rootPc, qualityId: parsed.qualityId });
+    const parsed = T.parseChordCandidates(clean);
+    const candidates = parsed.map((p) => ({ rootPc: p.rootPc, qualityId: p.qualityId }));
+    const best = parsed[0];
+    if (best && !best.unknown) {
       T.QUALITIES.forEach((q) => {
-        if (q.id !== parsed.qualityId && candidates.length < 7) {
-          const sym = T.formatChordName(parsed.rootPc, q.id).toLowerCase();
-          if (sym.startsWith(clean.toLowerCase()) || candidates.length < 5) {
-            candidates.push({ rootPc: parsed.rootPc, qualityId: q.id });
-          }
-        }
+        const seen = candidates.some((c) => c.rootPc === best.rootPc && c.qualityId === q.id);
+        if (!seen && candidates.length < 6) candidates.push({ rootPc: best.rootPc, qualityId: q.id });
       });
     }
 
@@ -1743,7 +2899,8 @@
       return;
     }
 
-    dd.innerHTML = candidates
+    const note = searchNote(best, clean);
+    dd.innerHTML = (note ? `<div class="sd-note">${esc(note)}</div>` : '') + candidates
       .map(
         (c) => `
       <button class="sd-item" data-action="pick-search-chord" data-root="${c.rootPc}" data-quality="${c.qualityId}">
@@ -1759,6 +2916,41 @@
   // =========================================================
   // EVENTS & INTERACTIVITY
   // =========================================================
+  // An import replaces the notebook: say what comes in and what goes away first
+  function confirmImport(imported) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'app-dialog';
+    dialog.setAttribute('aria-labelledby', 'importDialogTitle');
+    dialog.innerHTML = `
+      <form method="dialog">
+        <h2 id="importDialogTitle" class="panel-title">${esc(t('notebook.importConfirmTitle'))}</h2>
+        <p>${esc(t('notebook.importConfirmText'))}</p>
+        <dl class="import-counts">
+          ${[
+            ['favorites', 'importCountFavorites'],
+            ['savedProgressions', 'importCountProgressions'],
+            ['notes', 'importCountNotes'],
+            ['minuteRecords', 'importCountRecords']
+          ]
+            .filter(([key]) => imported[key])
+            .map(([key, label]) => `<dt>${esc(t(`notebook.${label}`))}</dt><dd>${Object.keys(state[key]).length} → ${Object.keys(imported[key]).length}</dd>`)
+            .join('')}
+        </dl>
+        <div class="app-dialog-actions">
+          <button class="btn btn-secondary" value="cancel">${esc(t('common.cancel'))}</button>
+          <button class="btn btn-primary" value="replace">${esc(t('notebook.importReplaceBtn'))}</button>
+        </div>
+      </form>`;
+    document.body.appendChild(dialog);
+    return new Promise((resolve) => {
+      dialog.addEventListener('close', () => {
+        dialog.remove();
+        resolve(dialog.returnValue === 'replace');
+      });
+      dialog.showModal();
+    });
+  }
+
   function bindDynamicInputs() {
     const langSel = document.getElementById('langSelect');
     if (langSel) {
@@ -1774,9 +2966,14 @@
         state.searchQuery = e.target.value;
         updateSearchDropdown(state.searchQuery);
       };
+      searchInput.onfocus = () => {
+        // Leave room for the results above the on-screen keyboard
+        if (global.matchMedia('(max-width: 720px)').matches) searchInput.closest('.picker-ribbon').scrollIntoView({ block: 'start' });
+      };
       searchInput.onkeydown = (e) => {
         if (e.key === 'Enter') {
           const parsed = T.parseChordQuery(state.searchQuery);
+          const note = searchNote(parsed, state.searchQuery);
           if (parsed) {
             state.rootPc = parsed.rootPc;
             state.qualityId = parsed.qualityId;
@@ -1786,7 +2983,9 @@
             recordRecentChord(state.rootPc, state.qualityId);
             savePersistedState();
             render();
+            revealChordCard();
             playExplorerVoicing('down');
+            if (note) showToast(note, { long: true });
           }
         }
       };
@@ -1803,22 +3002,28 @@
       };
     }
 
+    const minuteInput = document.getElementById('minuteCount');
+    if (minuteInput) {
+      minuteInput.onkeydown = (e) => {
+        if (e.key === 'Enter') saveMinute();
+      };
+    }
+
     const importInput = document.getElementById('importNotebookInput');
     if (importInput) {
       importInput.onchange = (e) => {
         const file = e.target.files && e.target.files[0];
+        e.target.value = '';
         if (!file) return;
         const reader = new FileReader();
         reader.onload = () => {
           try {
-            const data = JSON.parse(reader.result);
-            if (Array.isArray(data.favorites)) state.favorites = data.favorites;
-            if (data.notes && typeof data.notes === 'object') state.notes = data.notes;
-            if (data.mastery && typeof data.mastery === 'object') state.mastery = data.mastery;
-            if (Array.isArray(data.savedProgressions)) state.savedProgressions = data.savedProgressions;
-            savePersistedState();
-            showToast(t('notebook.importSuccess'));
-            render();
+            const imported = cleanNotebook(JSON.parse(reader.result));
+            if (!Object.keys(imported).length) throw new Error('not a FretAtlas notebook');
+            confirmImport(imported).then((ok) => {
+              if (!ok) return;
+              withUndo(t('notebook.importSuccess'), NOTEBOOK_KEYS, () => Object.assign(state, imported));
+            });
           } catch (_) {
             showToast(t('notebook.importError'));
           }
@@ -1900,6 +3105,7 @@
       render();
     } else if (act === 'toggle-sevenths') {
       state.useSevenths = !!el.checked;
+      savePersistedState();
       render();
     } else if (act === 'set-capo') {
       state.capo = parseInt(el.value, 10) || 0;
@@ -1909,20 +3115,63 @@
       render();
     } else if (act === 'set-pattern') {
       state.pattern = el.value;
-      if (A.isPlaying() && state.tab === 'progressions') startCurrentProgressionLoop();
+      savePersistedState();
+      if (A.isPlaying() && state.tab === 'progressions') startCurrentProgressionLoop(false);
+      render();
+    } else if (act === 'set-custom-title') {
+      // No render(): it would swallow the click that made the field lose focus
+      state.customTitle = el.value.trim();
+      el.value = state.customTitle;
+      savePersistedState();
+      const barTitle = document.querySelector('.ppb-title');
+      if (barTitle) barTitle.textContent = state.customTitle || t('progressions.builderTitle');
+    } else if (act === 'toggle-prog-countin') {
+      state.progCountIn = !!el.checked;
+      savePersistedState();
+      render();
+    } else if (act === 'set-builder-chord') {
+      const field = el.getAttribute('data-field');
+      state.builderChord[field] = field === 'rootPc' ? parseInt(el.value, 10) : el.value;
+      const { rootPc, qualityId } = state.builderChord;
+      const shape = V.getBestVoicing(T.normalizePc(rootPc - state.capo), qualityId, state.level);
+      if (shape && !A.isPlaying()) A.playChord(shape.frets, { mode: 'down', capo: state.capo });
+      render();
+    } else if (act === 'set-step-beats') {
+      const idx = parseInt(el.getAttribute('data-idx'), 10);
+      const beats = parseInt(el.value, 10) || 4;
+      const wasPlaying = A.isPlaying();
+      editCustomSteps((rows) => {
+        if (rows[idx]) rows[idx].step = Object.assign({}, rows[idx].step, { beats });
+      });
+      savePersistedState();
+      if (wasPlaying) startCurrentProgressionLoop(false);
       render();
     } else if (act === 'set-bpm') {
       state.bpm = parseInt(el.value, 10) || 100;
+      savePersistedState();
       const lbl = el.parentElement && el.parentElement.querySelector('span');
       if (lbl) lbl.textContent = `${state.bpm} ${t('common.bpm')}`;
-      if (A.isPlaying() && state.tab === 'progressions') startCurrentProgressionLoop();
+      if (A.isPlaying() && state.tab === 'progressions') A.setLoopBpm(state.bpm);
     } else if (act === 'set-trans-bpm') {
       state.transitionBpm = parseInt(el.value, 10) || 76;
       const lbl = el.parentElement && el.parentElement.querySelector('span');
       if (lbl) lbl.textContent = `${state.transitionBpm} ${t('common.bpm')}`;
+      if (A.isPlaying() && state.tab === 'practice') {
+        A.setLoopBpm(state.transitionBpm);
+        state.transitionLiveBpm = state.transitionBpm;
+      }
+      savePersistedState();
+    } else if (act === 'set-trans-ramp') {
+      state.transitionRamp = parseInt(el.value, 10) || 0;
+      savePersistedState();
       if (A.isPlaying() && state.tab === 'practice') startCurrentTransitionMetronome();
+    } else if (act === 'toggle-trans-countin') {
+      state.transitionCountIn = !!el.checked;
+      savePersistedState();
+      render();
     } else if (act === 'set-trans-beats') {
       state.transitionBeats = parseInt(el.value, 10) || 4;
+      savePersistedState();
       if (A.isPlaying() && state.tab === 'practice') startCurrentTransitionMetronome();
       render();
     } else if (act === 'set-trans-chord') {
@@ -1930,26 +3179,23 @@
       const field = el.getAttribute('data-field');
       const target = slot === 'A' ? state.transitionA : state.transitionB;
       target[field] = field === 'rootPc' ? parseInt(el.value, 10) : el.value;
+      savePersistedState();
       if (A.isPlaying() && state.tab === 'practice') startCurrentTransitionMetronome();
       render();
     }
   }
 
-  function startCurrentProgressionLoop() {
-    const active = getActiveProgressionData();
-    const items = active.steps.map((st) => ({
-      frets: st.voicing.frets,
-      capo: state.capo
-    }));
+  function startCurrentProgressionLoop(countIn) {
+    const items = getActiveProgressionData().steps.map((st) => ({ frets: st.voicing.frets, capo: state.capo, beats: st.beats }));
     A.startProgressionLoop(items, {
       bpm: state.bpm,
       pattern: state.pattern,
-      onStep: (idx) => {
-        state.playingStepIdx = idx;
-        updatePlaybackHighlights();
-      },
-      onSubBeat: (_, beatIdx) => {
-        state.playingBeatIdx = beatIdx;
+      countIn,
+      onBeat: (b) => {
+        const counting = b.countIn !== undefined;
+        state.playingStepIdx = counting ? -1 : b.step;
+        state.playingBeatIdx = counting ? b.countIn : b.beatInBar;
+        state.playingStepProgress = counting ? 0 : (b.beatInStep + 1) / b.beatsInStep;
         updatePlaybackHighlights();
       }
     });
@@ -1957,17 +3203,20 @@
   }
 
   function startCurrentTransitionMetronome() {
-    const vA = V.getBestVoicing(state.transitionA.rootPc, state.transitionA.qualityId, state.level);
-    const vB = V.getBestVoicing(state.transitionB.rootPc, state.transitionB.qualityId, state.level);
+    const { vA, vB } = getTransitionPair();
+    state.transitionLiveBpm = 0;
     A.startTransitionMetronome(
       { frets: vA.frets },
       { frets: vB.frets },
       {
         bpm: state.transitionBpm,
         beatsPerChord: state.transitionBeats,
-        onBeat: (barIdx, beatIdx) => {
-          state.transitionBar = barIdx;
-          state.transitionBeat = beatIdx;
+        countIn: state.transitionCountIn ? 4 : 0,
+        ramp: state.transitionRamp ? { step: state.transitionRamp, max: TRANS_BPM_MAX } : null,
+        onBeat: ({ chord, beat, bpm }) => {
+          state.transitionBar = chord;
+          state.transitionBeat = beat;
+          state.transitionLiveBpm = bpm;
           updatePlaybackHighlights();
         }
       }
@@ -2003,6 +3252,13 @@
     const act = target.getAttribute('data-action');
 
     switch (act) {
+      case 'toast-action': {
+        const action = toastAction;
+        hideToast();
+        if (action) action.run();
+        break;
+      }
+
       case 'go-home':
         stopAudioAndResetIndicators();
         state.tab = 'explorer';
@@ -2023,7 +3279,7 @@
         state.voicingIdx = 0;
         state.highlightFinger = 0;
         state.progVoicingOverrides = {};
-        state.flashcardCurrent = null;
+        resetExercise();
         savePersistedState();
         render();
         break;
@@ -2109,6 +3365,7 @@
         recordRecentChord(state.rootPc, state.qualityId);
         savePersistedState();
         render();
+        revealChordCard();
         playExplorerVoicing('down');
         break;
       }
@@ -2173,13 +3430,21 @@
       }
 
       // --- PROGRESSIONS ---
-      case 'select-key-root':
-        state.keyRootPc = parseInt(target.getAttribute('data-root'), 10);
+      case 'select-key-root': {
+        const nextRoot = parseInt(target.getAttribute('data-root'), 10);
+        // A custom progression follows the key, like the ones from the library
+        if (state.activeProgSource === 'custom') {
+          const shift = nextRoot - state.keyRootPc;
+          state.customSteps = state.customSteps.map((s) => Object.assign({}, s, { rootPc: T.normalizePc(s.rootPc + shift) }));
+          state.customKey = { rootPc: nextRoot, mode: state.keyMode };
+        }
+        state.keyRootPc = nextRoot;
         state.progVoicingOverrides = {};
         stopAudioAndResetIndicators();
         savePersistedState();
         render();
         break;
+      }
 
       case 'select-key-mode':
         state.keyMode = target.getAttribute('data-mode');
@@ -2213,6 +3478,7 @@
           state.pattern = found.pattern;
           state.progVoicingOverrides = {};
           stopAudioAndResetIndicators();
+          savePersistedState();
           render();
         }
         break;
@@ -2230,45 +3496,77 @@
         break;
       }
 
-      case 'add-custom-step': {
-        if (state.customSteps.length >= 8) return;
-        state.customSteps.push({
-          rootPc: parseInt(target.getAttribute('data-root'), 10),
-          qualityId: target.getAttribute('data-quality'),
-          roman: target.getAttribute('data-roman'),
-          role: target.getAttribute('data-role')
+      case 'add-custom-step':
+        addCustomStep(parseInt(target.getAttribute('data-root'), 10), target.getAttribute('data-quality'));
+        break;
+
+      case 'customize-prog': {
+        const active = getActiveProgressionData();
+        const overrides = state.progVoicingOverrides;
+        stopAudioAndResetIndicators();
+        replaceCustomProgression(() => {
+          state.customSteps = withoutPositions(stepsOf(active.steps));
+          state.customTitle = active.title;
+          useCustomProgression();
+          state.progVoicingOverrides = overrides;
         });
-        state.activeProgSource = 'custom';
-        state.progVoicingOverrides = {};
+        break;
+      }
+
+      case 'move-custom-step': {
+        const from = parseInt(target.getAttribute('data-idx'), 10);
+        const dir = parseInt(target.getAttribute('data-dir'), 10);
+        const to = from + dir;
+        if (!state.customSteps[from] || !state.customSteps[to]) break;
+        const wasPlaying = A.isPlaying();
+        editCustomSteps((rows) => rows.splice(to, 0, rows.splice(from, 1)[0]));
         savePersistedState();
+        if (wasPlaying) startCurrentProgressionLoop(false);
         render();
+        const card = document.querySelector(`.prog-step-card[data-prog-step="${to}"]`);
+        if (card) {
+          followInStrip(card);
+          const again = card.querySelector(`.psc-move[data-dir="${dir}"]:not([disabled])`) || card.querySelector('.psc-move:not([disabled])');
+          if (keyboardNav && again) again.focus({ preventScroll: true });
+        }
         break;
       }
 
       case 'remove-custom-step': {
         const idx = parseInt(target.getAttribute('data-idx'), 10);
-        state.customSteps.splice(idx, 1);
-        if (state.customSteps.length === 0) state.activeProgSource = 'preset';
-        state.progVoicingOverrides = {};
-        savePersistedState();
-        render();
+        const step = state.customSteps[idx];
+        if (!step) break;
+        stopAudioAndResetIndicators();
+        withUndo(t('notebook.removedStep', { chord: T.formatChordName(step.rootPc, step.qualityId) }), PROGRESSION_KEYS, () => {
+          editCustomSteps((rows) => rows.splice(idx, 1));
+          if (state.customSteps.length === 0) {
+            state.activeProgSource = 'preset';
+            state.customTitle = '';
+          }
+        });
         break;
       }
 
       case 'use-custom-prog':
-        state.activeProgSource = 'custom';
-        state.progVoicingOverrides = {};
+        // Back to the key it was written in
+        if (state.customKey) {
+          state.keyRootPc = T.normalizePc(state.customKey.rootPc);
+          state.keyMode = state.customKey.mode === 'minor' ? 'minor' : 'major';
+        }
+        useCustomProgression();
         stopAudioAndResetIndicators();
+        savePersistedState();
         render();
         break;
 
       case 'clear-custom-prog':
-        state.customSteps = [];
-        state.activeProgSource = 'preset';
-        state.progVoicingOverrides = {};
         stopAudioAndResetIndicators();
-        savePersistedState();
-        render();
+        withUndo(t('notebook.clearedProgression'), PROGRESSION_KEYS, () => {
+          state.customSteps = [];
+          state.activeProgSource = 'preset';
+          state.customTitle = '';
+          state.progVoicingOverrides = {};
+        });
         break;
 
       case 'play-prog-step': {
@@ -2294,35 +3592,46 @@
 
       case 'toggle-prog-play':
         if (A.isPlaying()) stopAudioAndResetIndicators();
-        else startCurrentProgressionLoop();
+        else startCurrentProgressionLoop(state.progCountIn);
         break;
 
       case 'toggle-stage-mode':
         state.stageMode = !state.stageMode;
         render();
+        if (state.stageMode) global.scrollTo(0, 0);
+        else {
+          const panel = document.querySelector('.active-prog-panel');
+          if (panel) panel.scrollIntoView({ block: 'start' });
+        }
         break;
 
-      case 'save-active-progression': {
-        const active = getActiveProgressionData();
-        const keyTxt = `${T.noteName(state.keyRootPc)} ${t(state.keyMode === 'minor' ? 'progressions.minorScale' : 'progressions.majorScale')}`;
-        state.savedProgressions.unshift({
-          id: `sp_${Date.now()}`,
-          title: `${active.title} (${keyTxt})`,
-          keyRootPc: state.keyRootPc,
-          keyMode: state.keyMode,
-          capo: state.capo,
-          steps: active.steps.map((s) => ({
-            rootPc: s.soundingRootPc,
-            qualityId: s.qualityId,
-            roman: s.roman,
-            role: s.role
-          }))
-        });
+      case 'save-active-progression':
+        saveToNotebook(currentSuite());
         savePersistedState();
         showToast(t('progressions.savedProgressionMsg'));
         renderHeader();
         break;
+
+      case 'share-progression': {
+        const suite = currentSuite();
+        shareLink(L.progressionHash(suite), suite.title);
+        break;
       }
+
+      case 'share-saved-prog': {
+        const sp = state.savedProgressions.find((p) => p.id === target.getAttribute('data-id'));
+        if (sp) shareLink(L.progressionHash(sp), sp.title);
+        break;
+      }
+
+      case 'print':
+        stopAudioAndResetIndicators();
+        global.print();
+        break;
+
+      case 'share-chord':
+        shareLink(currentHash(), T.formatChordName(state.rootPc, state.qualityId));
+        break;
 
       case 'jump-explorer': {
         stopAudioAndResetIndicators();
@@ -2366,8 +3675,9 @@
         break;
 
       case 'clear-reverse':
-        state.reverseFrets = [-1, -1, -1, -1, -1, -1];
-        render();
+        withUndo(t('notebook.clearedNeck'), ['reverseFrets'], () => {
+          state.reverseFrets = [-1, -1, -1, -1, -1, -1];
+        });
         break;
 
       case 'load-reverse-preset': {
@@ -2391,13 +3701,23 @@
       case 'set-practice-subtab':
         stopAudioAndResetIndicators();
         state.practiceSubTab = target.getAttribute('data-subtab');
+        savePersistedState();
         render();
         break;
 
       case 'set-deck':
         state.deckMode = target.getAttribute('data-deck');
-        pickNextFlashcard(null);
+        resetExercise();
+        savePersistedState();
         render();
+        break;
+
+      case 'set-fc-mode':
+        state.fcMode = target.getAttribute('data-mode');
+        resetExercise();
+        savePersistedState();
+        render();
+        if (state.fcMode === 'ear') playQuizChord(state.quiz.answer);
         break;
 
       case 'fc-hint':
@@ -2405,35 +3725,79 @@
         render();
         break;
 
-      case 'fc-reveal': {
-        state.flashcardRevealed = true;
+      case 'fc-reveal':
+        revealFlashcard();
+        break;
+
+      case 'fc-replay':
+        if (state.flashcardCurrent) playQuizChord(state.flashcardCurrent);
+        break;
+
+      case 'fc-rate':
+        rateFlashcard(parseInt(target.getAttribute('data-rating'), 10));
+        break;
+
+      case 'fc-practice-more':
+        if (state.deckMode === 'due') state.deckMode = 'level';
+        state.flashcardFree = true;
+        pickNextFlashcard(null);
         render();
-        if (state.flashcardCurrent) {
-          const v = V.getBestVoicing(state.flashcardCurrent.rootPc, state.flashcardCurrent.qualityId, state.level);
-          if (v) A.playChord(v.frets, { mode: 'down' });
-        }
+        break;
+
+      case 'quiz-listen':
+        playQuizChord(state.quiz.answer, target.getAttribute('data-mode'));
+        break;
+
+      case 'quiz-answer':
+        answerQuiz(parseInt(target.getAttribute('data-idx'), 10));
+        break;
+
+      case 'quiz-next':
+        nextQuiz();
+        break;
+
+      case 'minute-start':
+        startMinute();
+        break;
+
+      case 'minute-tap':
+        tapMinute();
+        break;
+
+      case 'minute-stop':
+        stopAudioAndResetIndicators();
+        render();
+        break;
+
+      case 'minute-step': {
+        const input = document.getElementById('minuteCount');
+        if (input) input.value = Math.max(0, Math.min(Pr.MINUTE_MAX, (parseInt(input.value, 10) || 0) + parseInt(target.getAttribute('data-delta'), 10)));
         break;
       }
 
-      case 'fc-replay': {
-        if (state.flashcardCurrent) {
-          const v = V.getBestVoicing(state.flashcardCurrent.rootPc, state.flashcardCurrent.qualityId, state.level);
-          if (v) A.playChord(v.frets, { mode: 'down' });
-        }
+      case 'minute-save':
+        saveMinute();
         break;
-      }
 
-      case 'fc-rate': {
-        if (!state.flashcardCurrent) break;
-        const rating = parseInt(target.getAttribute('data-rating'), 10);
-        const k = chordKey(state.flashcardCurrent.rootPc, state.flashcardCurrent.qualityId);
-        const prev = state.mastery[k] || { level: 0, nextDue: 0 };
-        const nextLevel = rating === 0 ? 0 : rating === 1 ? Math.max(1, prev.level) : Math.min(3, prev.level + 1);
-        const intervalsMs = [0, 60 * 1000, 12 * 3600 * 1000, 72 * 3600 * 1000];
-        state.mastery[k] = { level: nextLevel, nextDue: Date.now() + intervalsMs[nextLevel] };
+      case 'minute-discard':
+        state.minute = { phase: 'idle', count: 0 };
+        render();
+        break;
+
+      case 'pick-pair': {
+        const [a, b] = target.getAttribute('data-pair').split('|').map(parseChordKey);
+        state.transitionA = a;
+        state.transitionB = b;
         savePersistedState();
-        pickNextFlashcard(k);
         render();
+        break;
+      }
+
+      case 'remove-pair-record': {
+        const pair = target.getAttribute('data-pair');
+        withUndo(t('practice.minuteRemoved', { pair: pairLabel(pair) }), ['minuteRecords'], () => {
+          delete state.minuteRecords[pair];
+        });
         break;
       }
 
@@ -2449,6 +3813,7 @@
         const tmp = Object.assign({}, state.transitionA);
         state.transitionA = Object.assign({}, state.transitionB);
         state.transitionB = tmp;
+        savePersistedState();
         if (A.isPlaying() && state.tab === 'practice') startCurrentTransitionMetronome();
         render();
         break;
@@ -2462,9 +3827,10 @@
       // --- NOTEBOOK ---
       case 'remove-fav': {
         const k = target.getAttribute('data-key');
-        state.favorites = state.favorites.filter((x) => x !== k);
-        savePersistedState();
-        render();
+        const fav = parseChordKey(k);
+        withUndo(t('notebook.removedFavorite', { chord: T.formatChordName(fav.rootPc, fav.qualityId) }), ['favorites'], () => {
+          state.favorites = state.favorites.filter((x) => x !== k);
+        });
         break;
       }
 
@@ -2472,35 +3838,25 @@
         const id = target.getAttribute('data-id');
         const sp = state.savedProgressions.find((p) => p.id === id);
         if (sp) {
-          state.keyRootPc = sp.keyRootPc;
-          state.keyMode = sp.keyMode;
-          state.capo = sp.capo || 0;
-          state.customSteps = sp.steps.slice();
-          state.activeProgSource = 'custom';
-          state.progVoicingOverrides = {};
-          state.tab = 'progressions';
-          render();
+          replaceCustomProgression(() => loadSuite(sp));
+          revealActiveProgression();
         }
         break;
       }
 
       case 'delete-saved-prog': {
         const id = target.getAttribute('data-id');
-        state.savedProgressions = state.savedProgressions.filter((p) => p.id !== id);
-        savePersistedState();
-        render();
+        withUndo(t('notebook.deletedProgression'), ['savedProgressions'], () => {
+          state.savedProgressions = state.savedProgressions.filter((p) => p.id !== id);
+        });
         break;
       }
 
       case 'export-notebook': {
-        const payload = {
-          app: 'FretAtlas',
-          exportedAt: new Date().toISOString(),
-          favorites: state.favorites,
-          notes: state.notes,
-          mastery: state.mastery,
-          savedProgressions: state.savedProgressions
-        };
+        const payload = { app: 'FretAtlas', exportedAt: new Date().toISOString() };
+        NOTEBOOK_KEYS.forEach((k) => {
+          payload[k] = state[k];
+        });
         const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -2516,7 +3872,18 @@
   }
 
   function handleKeyDown(e) {
+    if (e.key === 'Tab') keyboardNav = true;
+    if (document.querySelector('dialog[open]')) return;
     if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) {
+      return;
+    }
+    // Space / Enter must activate the control reached with the keyboard, not trigger the shortcut
+    const focused = keyboardNav && e.target && e.target.matches && e.target.matches('button, [role="button"]');
+    if (focused && (e.code === 'Space' || e.key === 'Enter')) {
+      if (e.target.tagName !== 'BUTTON') {
+        e.preventDefault();
+        e.target.click();
+      }
       return;
     }
     if (e.key === 'Escape') {
@@ -2532,13 +3899,24 @@
       if (state.tab === 'explorer') playExplorerVoicing('down');
       else if (state.tab === 'progressions') {
         if (A.isPlaying()) stopAudioAndResetIndicators();
-        else startCurrentProgressionLoop();
+        else startCurrentProgressionLoop(state.progCountIn);
       } else if (state.tab === 'practice' && state.practiceSubTab === 'transitions') {
         if (A.isPlaying()) stopAudioAndResetIndicators();
         else startCurrentTransitionMetronome();
+      } else if (state.tab === 'practice' && state.practiceSubTab === 'minute') {
+        if (state.minute.phase === 'run') tapMinute();
+        else if (state.minute.phase === 'idle' && document.querySelector('[data-action="minute-start"]:not([disabled])')) startMinute();
+      } else if (state.tab === 'practice') {
+        if (state.fcMode === 'play') {
+          if (!state.flashcardRevealed) revealFlashcard();
+        } else if (state.quiz && state.quiz.picked >= 0) nextQuiz();
+        else if (state.quiz && state.quiz.mode === 'ear') playQuizChord(state.quiz.answer);
       } else if (state.tab === 'reverse') {
         A.playChord(state.reverseFrets, { mode: 'down', onStringPluck: (s, f) => animateFretboardString(s, f) });
       }
+    } else if (/^[1-4]$/.test(e.key) && state.tab === 'practice' && state.practiceSubTab === 'flashcards') {
+      if (state.fcMode !== 'play') answerQuiz(Number(e.key) - 1);
+      else if (e.key !== '4') rateFlashcard(Number(e.key) - 1);
     } else if ((e.key === 'a' || e.key === 'A') && state.tab === 'explorer') {
       playExplorerVoicing('arp');
     } else if (state.tab === 'explorer' && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
@@ -2553,6 +3931,38 @@
     }
   }
 
+  // Keep a copy of the app on the device (sw.js), and say when a newer one has arrived
+  function setUpOffline() {
+    const sw = global.navigator && global.navigator.serviceWorker;
+    if (!sw || !global.location.protocol.startsWith('http')) return;
+
+    // While developing, a reload must show the files being edited. Add ?offline to the address to try the offline copy
+    if (/^(localhost|127\.0\.0\.1|\[::1\])$/.test(global.location.hostname) && !/[?&]offline\b/.test(global.location.search)) {
+      sw.getRegistration().then((reg) => reg && reg.unregister());
+      return;
+    }
+
+    let announced = false;
+    const announceUpdate = () => {
+      if (announced) return;
+      announced = true;
+      showNotice(t('common.updateReady'), { action: { label: t('common.reload'), run: () => global.location.reload() } });
+    };
+    const hadCopy = !!sw.controller;
+    sw.addEventListener('message', (e) => e.data === 'updated' && announceUpdate());
+    sw.addEventListener('controllerchange', () => hadCopy && announceUpdate()); // sw.js itself has changed
+    sw.register('sw.js')
+      .then((reg) => {
+        if (hadCopy) sw.controller.postMessage('check');
+        else if (reg.installing) {
+          reg.installing.addEventListener('statechange', (e) => {
+            if (e.target.state === 'activated') showNotice(t('common.offlineReady'), { long: true });
+          });
+        }
+      })
+      .catch(() => {}); // private browsing, storage full: the app still works online
+  }
+
   function init() {
     loadPersistedState();
     applyTheme();
@@ -2565,7 +3975,18 @@
     });
     document.addEventListener('change', handleChange);
     document.addEventListener('keydown', handleKeyDown);
-    render();
+    document.addEventListener('pointerdown', () => {
+      keyboardNav = false;
+    });
+    setUpPrinting();
+    openAddress();
+    if (document.readyState === 'complete') setUpOffline();
+    else global.addEventListener('load', setUpOffline);
+    global.addEventListener('hashchange', () => {
+      if (global.location.hash === currentHash()) return;
+      stopAudioAndResetIndicators();
+      openAddress();
+    });
   }
 
   if (typeof document !== 'undefined') {
@@ -2573,5 +3994,5 @@
     else init();
   }
 
-  FA.app = { state, render, init, optimizeProgressionVoicings };
+  FA.app = { state, render, init, optimizeProgressionVoicings, cleanNotebook, getPrintSheet, currentSuite, openSharedSuite, currentHash };
 })(typeof window !== 'undefined' ? window : globalThis);

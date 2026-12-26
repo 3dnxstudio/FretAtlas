@@ -21,9 +21,11 @@
   let muted = false;
 
   const bufferCache = new Map();
-  let activeTimers = [];
+  const activeTimers = new Set();
   let activeSources = [];
   let loopRunning = false;
+  let loopBpm = 100;
+  let ringing = []; // per string: gain of the note a loop left sounding, muted when the string is played again
 
   // Build a smooth natural wooden-room stereo impulse response (no external files)
   function createRoomImpulse(c, seconds, decayRate) {
@@ -340,12 +342,42 @@
       gain.connect(bus);
     }
 
+    startSource(src, when);
+    return gain;
+  }
+
+  // Everything that starts, or is planned to start, can be cancelled by stopAll
+  function startSource(src, when) {
     src.start(when);
     activeSources.push(src);
     src.onended = () => {
       const i = activeSources.indexOf(src);
       if (i !== -1) activeSources.splice(i, 1);
     };
+  }
+
+  function clockNow() {
+    return ctx ? ctx.currentTime : Date.now() / 1000;
+  }
+
+  function later(fn, ms) {
+    const id = setTimeout(() => {
+      activeTimers.delete(id);
+      fn();
+    }, Math.max(0, ms));
+    activeTimers.add(id);
+  }
+
+  // Run a visual update when the sound planned at this time is heard (Bluetooth adds a delay)
+  function whenHeard(time, fn) {
+    const latency = Math.min(0.5, (ctx && ctx.outputLatency) || 0);
+    later(fn, (time - clockNow() + latency) * 1000);
+  }
+
+  function muteString(stringIdx, when) {
+    const gain = ringing[stringIdx];
+    if (gain) gain.gain.setTargetAtTime(0, when, 0.012);
+    ringing[stringIdx] = null;
   }
 
   function pluckNote(midi, velocity, stringIndex) {
@@ -376,6 +408,8 @@
     const vel = opts.velocity || 0.88;
     const onStringPluck = opts.onStringPluck || null;
     const startTime = opts.time !== undefined ? opts.time : c.currentTime + 0.012;
+    // In a loop, a real guitar never sounds two chords at once: lifting the fingers mutes the previous one
+    if (opts.newChord) for (let str = 0; str < 6; str++) muteString(str, startTime);
 
     let notes = fretsToMidiList(frets, capo);
     if (!notes.length) return;
@@ -407,13 +441,11 @@
           ? 0.94
           : 0.86;
 
-      playNoteAt(n.midi, playAt, vel * accent, pan);
+      if (opts.inLoop) muteString(n.string, playAt);
+      const gain = playNoteAt(n.midi, playAt, vel * accent, pan);
+      if (opts.inLoop) ringing[n.string] = gain;
 
-      if (onStringPluck) {
-        const delayMs = Math.max(0, Math.round((playAt - c.currentTime) * 1000));
-        const tid = setTimeout(() => onStringPluck(n.string, n.fret, n.midi), delayMs);
-        activeTimers.push(tid);
-      }
+      if (onStringPluck) later(() => onStringPluck(n.string, n.fret, n.midi), (playAt - c.currentTime) * 1000);
 
       offset += baseStagger;
     });
@@ -435,108 +467,174 @@
 
     osc.connect(gain);
     gain.connect(masterGain);
-    osc.start(t);
+    startSource(osc, t);
     osc.stop(t + 0.055);
+  }
+
+  // Clicks planned from now: [{ at: seconds, accent }]
+  function scheduleClicks(clicks) {
+    const c = ensureContext();
+    if (!c) return;
+    const start = c.currentTime + 0.02;
+    clicks.forEach((k) => playClick(k.accent, start + k.at));
   }
 
   function stopAll() {
     loopRunning = false;
+    planAhead = null;
     activeTimers.forEach((id) => clearTimeout(id));
-    activeTimers = [];
+    activeTimers.clear();
     activeSources.forEach((src) => {
       try {
         src.stop();
       } catch (_) {}
     });
     activeSources = [];
+    ringing = [];
   }
 
-  // Loop a sequence of chords with beat-level visual telemetry
+  // Change the tempo of the running loop from its next beat, without restarting it
+  function setLoopBpm(bpm) {
+    loopBpm = Math.max(40, Math.min(200, Number(bpm) || 100));
+  }
+
+  function getLoopBpm() {
+    return loopBpm;
+  }
+
+  // The beat is planned a little ahead on the audio clock. Timers only refill the queue: when one is late
+  // because the page is busy, the sound stays in time and the delay never adds up.
+  const REFILL_MS = 30;
+  let planAhead = null;
+  function runBeats(planBeat) {
+    loopRunning = true;
+    let index = 0;
+    let next = null;
+    planAhead = () => {
+      const now = clockNow();
+      // First beat, or back from a long sleep: carry on from now instead of rushing through missed beats
+      if (next === null || next < now) next = now + 0.1;
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      const horizon = now + (hidden ? 1.6 : 0.2); // hidden tabs get at most one timer per second
+      while (next < horizon) {
+        const length = 60 / loopBpm;
+        planBeat(index, next, length);
+        next += length;
+        index++;
+      }
+    };
+    const refill = () => {
+      planAhead();
+      later(refill, REFILL_MS);
+    };
+    refill();
+  }
+
+  // Timers slow down as soon as the tab is hidden: fill the longer queue before that
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && planAhead) planAhead();
+    });
+  }
+
+  // Strings are synthesized on first use: do it before the chord is due
+  function warmUp(item) {
+    if (ctx && item && item.frets) fretsToMidiList(item.frets, item.capo).forEach((n) => getPluckBuffer(n.midi, tone));
+  }
+
+  /**
+   * Lay out a progression beat by beat (pure, testable in Node).
+   * items: [{ beats }], pattern: events of a 4-beat bar.
+   * Bars run across short chords (2 + 2 beats share one bar); chords of 3 or 6 beats make it a waltz.
+   */
+  function buildLoopTimeline(items, pattern) {
+    const lengths = items.map((it) => it.beats || 4);
+    const barLength = lengths.every((n) => n % 3 === 0) && lengths.some((n) => n % 4 !== 0) ? 3 : 4;
+    const beats = [];
+    lengths.forEach((length, step) => {
+      for (let beatInStep = 0; beatInStep < length; beatInStep++) {
+        const beatInBar = beats.length % barLength;
+        const events = pattern
+          .filter((ev) => Math.floor(ev.beat) === beatInBar)
+          .map((ev) => ({ offset: ev.beat - beatInBar, type: ev.type, vel: ev.vel }));
+        // A chord is always struck on its first beat, even where the pattern rests
+        if (beatInStep === 0 && !events.some((ev) => ev.offset === 0)) {
+          events.unshift({ offset: 0, type: pattern[0].type, vel: 0.9 });
+        }
+        beats.push({ step, beatInStep, beatsInStep: length, beatInBar, events });
+      }
+    });
+    return { beats, barLength };
+  }
+
+  // Loop a progression. onBeat receives { step, beatInStep, beatInBar }, or { countIn } before the first bar
   function startProgressionLoop(items, config) {
     stopAll();
     if (!items || !items.length) return;
     ensureContext();
-    loopRunning = true;
-
-    const bpm = Math.max(45, Math.min(200, (config && config.bpm) || 100));
-    const patternKey = (config && config.pattern) || 'folk';
+    const cfg = config || {};
+    setLoopBpm(cfg.bpm);
     const patterns = (FA.progressions && FA.progressions.STRUM_PATTERNS) || {};
-    const events = patterns[patternKey] || [{ beat: 0, type: 'down', vel: 0.95 }];
-    const onStep = config && config.onStep;
-    const onSubBeat = config && config.onSubBeat;
-    const beatMs = (60 / bpm) * 1000;
-    const barMs = beatMs * 4;
+    const { beats, barLength } = buildLoopTimeline(items, patterns[cfg.pattern] || patterns.folk || [{ beat: 0, type: 'down', vel: 0.95 }]);
+    const countIn = cfg.countIn ? barLength : 0;
+    warmUp(items[0]);
 
-    let stepIdx = 0;
-
-    function scheduleBar() {
-      if (!loopRunning) return;
-      const currentIdx = stepIdx % items.length;
-      const item = items[currentIdx];
-
-      if (onStep) onStep(currentIdx);
-
-      // Schedule 4 quarter-beat pulse ticks for visual rhythm strip
-      if (onSubBeat) {
-        for (let b = 0; b < 4; b++) {
-          const btid = setTimeout(() => {
-            if (!loopRunning) return;
-            onSubBeat(currentIdx, b);
-          }, Math.round(b * beatMs));
-          activeTimers.push(btid);
-        }
+    runBeats((index, time, length) => {
+      if (index < countIn) {
+        playClick(index === 0, time);
+        whenHeard(time, () => cfg.onBeat && cfg.onBeat({ countIn: index }));
+        return;
       }
-
-      events.forEach((ev) => {
-        const delay = Math.round(ev.beat * beatMs);
-        const tid = setTimeout(() => {
-          if (!loopRunning) return;
-          playChord(item.frets, { mode: ev.type, capo: item.capo || 0, velocity: ev.vel });
-        }, delay);
-        activeTimers.push(tid);
+      const beat = beats[(index - countIn) % beats.length];
+      const item = items[beat.step];
+      beat.events.forEach((ev) => {
+        playChord(item.frets, {
+          mode: ev.type,
+          capo: item.capo || 0,
+          velocity: ev.vel,
+          time: time + ev.offset * length,
+          inLoop: true,
+          newChord: beat.beatInStep === 0 && ev.offset === 0
+        });
       });
-
-      stepIdx++;
-      const nextTid = setTimeout(scheduleBar, barMs);
-      activeTimers.push(nextTid);
-    }
-
-    scheduleBar();
+      if (beat.beatInStep === 0) later(() => warmUp(items[(beat.step + 1) % items.length]), 60);
+      whenHeard(time, () => cfg.onBeat && cfg.onBeat(beat));
+    });
   }
 
+  // Alternate two chords on a metronome.
+  // countIn: beats clicked first. ramp: { step, max } adds step BPM every 4 round trips.
+  // onBeat receives { chord: 0 | 1, beat, bpm }, with chord -1 during the count-in
   function startTransitionMetronome(chordA, chordB, config) {
     stopAll();
     ensureContext();
-    loopRunning = true;
+    const cfg = config || {};
+    setLoopBpm(cfg.bpm || 76);
+    const beatsPerChord = cfg.beatsPerChord || 4;
+    const countIn = cfg.countIn || 0;
+    const rampEvery = beatsPerChord * 2 * 4;
+    warmUp(chordA);
+    warmUp(chordB);
 
-    const bpm = Math.max(40, Math.min(180, (config && config.bpm) || 76));
-    const beatsPerChord = (config && config.beatsPerChord) || 4;
-    const onBeat = config && config.onBeat;
-    const beatMs = (60 / bpm) * 1000;
-
-    let totalBeat = 0;
-
-    function tick() {
-      if (!loopRunning) return;
-      const barIndex = Math.floor(totalBeat / beatsPerChord) % 2;
-      const beatInBar = totalBeat % beatsPerChord;
-      const isDownbeat = beatInBar === 0;
-
-      playClick(isDownbeat);
-      if (isDownbeat) {
-        const target = barIndex === 0 ? chordA : chordB;
+    runBeats((index, time) => {
+      const n = index - countIn;
+      const counting = n < 0;
+      // The length of this beat is already set: a new tempo starts at the next one
+      if (cfg.ramp && (n + 1) % rampEvery === 0 && !counting && loopBpm < cfg.ramp.max) {
+        loopBpm = Math.min(cfg.ramp.max, loopBpm + cfg.ramp.step);
+      }
+      const chord = counting ? -1 : Math.floor(n / beatsPerChord) % 2;
+      const beat = (counting ? index : n) % beatsPerChord;
+      playClick(counting ? index === 0 : beat === 0, time);
+      if (!counting && beat === 0) {
+        const target = chord === 0 ? chordA : chordB;
         if (target && target.frets) {
-          playChord(target.frets, { mode: 'down', capo: target.capo || 0, velocity: 0.78 });
+          playChord(target.frets, { mode: 'down', capo: target.capo || 0, velocity: 0.78, time, inLoop: true, newChord: true });
         }
       }
-      if (onBeat) onBeat(barIndex, beatInBar, beatsPerChord);
-
-      totalBeat++;
-      const tid = setTimeout(tick, beatMs);
-      activeTimers.push(tid);
-    }
-
-    tick();
+      const bpm = loopBpm;
+      whenHeard(time, () => cfg.onBeat && cfg.onBeat({ chord, beat, bpm }));
+    });
   }
 
   function setTone(nextTone) {
@@ -598,9 +696,13 @@
     pluckNote,
     playChord,
     playClick,
+    scheduleClicks,
     stopAll,
+    buildLoopTimeline,
     startProgressionLoop,
     startTransitionMetronome,
+    setLoopBpm,
+    getLoopBpm,
     setTone,
     getTone,
     setVolume,

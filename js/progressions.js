@@ -1,5 +1,6 @@
 /* FretAtlas — Chord Progressions & Strumming Patterns Library
- * Each step specifies semitone offset from Key Root + quality + Roman numeral + role.
+ * Each step specifies semitone offset from Key Root + quality + Roman numeral + role,
+ * and its length in beats when it is not one bar of 4.
  * Transposes cleanly to all 12 keys and supports Capo shape shifting.
  */
 (function (global) {
@@ -266,6 +267,53 @@
         { semi: 5, quality: '7', roman: 'IV7', role: 'subdominant' },
         { semi: 0, quality: '7', roman: 'I7', role: 'tonic' },
         { semi: 7, quality: '7', roman: 'V7', role: 'dominant' }
+      ]
+    },
+    {
+      id: 'blues-12',
+      style: 'blues',
+      mode: 'major',
+      level: 'beginner',
+      bpm: 92,
+      pattern: 'shuffle',
+      names: { fr: 'Blues de 12 mesures', en: '12-Bar Blues', es: 'Blues de 12 compases', de: '12-Takt-Blues' },
+      vibe: {
+        fr: 'La grille complète, avec son retour sur le V7 à la dernière mesure : la base de toutes les jams.',
+        en: 'The full form, with its V7 turnaround in the last bar — the common ground of every jam.',
+        es: 'La rueda completa, con la vuelta al V7 en el último compás: la base de cualquier jam.',
+        de: 'Die ganze Form mit dem V7-Turnaround im letzten Takt – die Grundlage jeder Jam.'
+      },
+      steps: [
+        { semi: 0, quality: '7', roman: 'I7', role: 'tonic', beats: 16 },
+        { semi: 5, quality: '7', roman: 'IV7', role: 'subdominant', beats: 8 },
+        { semi: 0, quality: '7', roman: 'I7', role: 'tonic', beats: 8 },
+        { semi: 7, quality: '7', roman: 'V7', role: 'dominant' },
+        { semi: 5, quality: '7', roman: 'IV7', role: 'subdominant' },
+        { semi: 0, quality: '7', roman: 'I7', role: 'tonic' },
+        { semi: 7, quality: '7', roman: 'V7', role: 'dominant' }
+      ]
+    },
+    {
+      id: 'blues-12-minor',
+      style: 'blues',
+      mode: 'minor',
+      level: 'intermediate',
+      bpm: 80,
+      pattern: 'shuffle',
+      names: { fr: 'Blues mineur de 12 mesures', en: '12-Bar Minor Blues', es: 'Blues menor de 12 compases', de: '12-Takt-Moll-Blues' },
+      vibe: {
+        fr: 'La grille en mineur : le VImaj7 glisse d’un demi-ton vers le V7, le moment le plus tendu.',
+        en: 'The minor form: VImaj7 slides down a half step into V7, its tensest moment.',
+        es: 'La rueda en menor: el VImaj7 baja un semitono hacia el V7, el momento más tenso.',
+        de: 'Die Moll-Form: Der VImaj7 rutscht einen Halbton zum V7, der spannendste Moment.'
+      },
+      steps: [
+        { semi: 0, quality: 'm7', roman: 'i7', role: 'tonic', beats: 16 },
+        { semi: 5, quality: 'm7', roman: 'iv7', role: 'subdominant', beats: 8 },
+        { semi: 0, quality: 'm7', roman: 'i7', role: 'tonic', beats: 8 },
+        { semi: 8, quality: 'maj7', roman: 'VImaj7', role: 'submediant' },
+        { semi: 7, quality: '7', roman: 'V7', role: 'dominant' },
+        { semi: 0, quality: 'm7', roman: 'i7', role: 'tonic', beats: 8 }
       ]
     },
     {
@@ -676,6 +724,7 @@
         qualityId: step.quality,
         roman: step.roman,
         role: step.role,
+        beats: step.beats || 4,
         soundingRootPc,
         soundingName: T.formatChordName(soundingRootPc, step.quality, preferFlatSound),
         shapeRootPc,
@@ -693,10 +742,33 @@
     });
   }
 
+  /**
+   * Bars of a printed chord chart: [[{ step, beats, held }]].
+   * A chord longer than a bar runs into the next ones (held); short chords share a bar.
+   */
+  function layoutBars(steps, barLength) {
+    const bars = [];
+    let room = 0;
+    steps.forEach((s, step) => {
+      for (let left = s.beats || 4, held = false; left > 0; held = true) {
+        if (room === 0) {
+          bars.push([]);
+          room = barLength;
+        }
+        const beats = Math.min(left, room);
+        bars[bars.length - 1].push({ step, beats, held });
+        left -= beats;
+        room -= beats;
+      }
+    });
+    return bars;
+  }
+
   FA.progressions = {
     PROGRESSIONS,
     STRUM_PATTERNS,
     resolveProgression,
-    getProgressions
+    getProgressions,
+    layoutBars
   };
 })(typeof window !== 'undefined' ? window : globalThis);

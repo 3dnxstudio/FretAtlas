@@ -107,14 +107,32 @@
     return noteName(rootPc, preferFlat) + q.symbol;
   }
 
+  const LETTERS = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
+  const LETTER_PC = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+
+  // Name a chord tone from its degree: the b7 of C is Bb (not A#), the b3 of C is Eb (not D#).
+  // Falls back to the plain guitarist name for E#, B#, Cb, Fb and double accidentals.
+  function chordNoteName(rootPc, notePc, qualityId) {
+    const pc = normalizePc(notePc);
+    const q = QUALITY_MAP[qualityId];
+    const idx = q ? q.intervals.indexOf(normalizePc(pc - rootPc)) : -1;
+    if (idx === -1) return noteName(pc);
+    const degree = parseInt(q.labels[idx].replace(/\D/g, ''), 10);
+    const rootLetter = LETTERS.indexOf(noteName(rootPc)[0]);
+    const letter = LETTERS[(rootLetter + degree - 1) % 7];
+    const offset = normalizePc(pc - LETTER_PC[letter]);
+    if (offset === 0) return letter;
+    const name = offset === 1 ? `${letter}#` : offset === 11 ? `${letter}b` : '';
+    return !name || ['E#', 'B#', 'Cb', 'Fb'].includes(name) ? noteName(pc) : name;
+  }
+
   function getChordNotes(rootPc, qualityId, preferFlat) {
     const q = QUALITY_MAP[qualityId] || QUALITY_MAP.maj;
-    const useFlat = preferFlat !== undefined ? preferFlat : [5, 10, 3, 8].includes(normalizePc(rootPc));
     return q.intervals.map((semitones, i) => {
       const pc = normalizePc(rootPc + semitones);
       return {
         pc,
-        name: noteName(pc, useFlat),
+        name: preferFlat !== undefined ? noteName(pc, preferFlat) : chordNoteName(rootPc, pc, q.id),
         semitones,
         label: q.labels[i],
         category: (INTERVAL_META[semitones] || { category: 'color' }).category
@@ -139,76 +157,99 @@
     return { semitones, label: meta.key === '1' ? 'R' : meta.key, category: meta.category };
   }
 
-  // Parse free-text chord search (e.g. "F#m7", "Bb", "dsus4", "C maj7", "Gadd9")
+  // Free-text chord search: letters (F#m7, Bb, Hm) and solfège (Do, Sol7, La m, Si bémol)
+  const SOLFEGE_PC = { do: 0, re: 2, mi: 4, fa: 5, sol: 7, la: 9, si: 11 };
+  const QUALITY_ALIASES = {
+    '': 'maj', maj: 'maj', m: 'm', min: 'm', '-': 'm', 5: '5', power: '5',
+    7: '7', dom7: '7', maj7: 'maj7', 'δ': 'maj7', 'δ7': 'maj7', m7: 'm7', min7: 'm7', '-7': 'm7',
+    6: '6', maj6: '6', m6: 'm6', min6: 'm6',
+    sus4: 'sus4', sus: 'sus4', sus2: 'sus2', add9: 'add9', add2: 'add9', '7sus4': '7sus4', '7sus': '7sus4',
+    dim: 'dim', o: 'dim', '°': 'dim', dim7: 'dim7', o7: 'dim7', '°7': 'dim7', aug: 'aug', '+': 'aug',
+    m7b5: 'm7b5', min7b5: 'm7b5', 'ø': 'm7b5', 'ø7': 'm7b5', 9: '9', maj9: 'maj9', m9: 'm9', min9: 'm9'
+  };
+
+  function normalizeQuery(text) {
+    return text
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/♯|\s*(?:diese|sharp|sostenido)/gi, '#')
+      .replace(/♭|\s*(?:bemol|flat)/gi, 'b')
+      .replace(/[\s()]+/g, '');
+  }
+
+  function normalizeSuffix(text) {
+    // Capital M means major (CM7 = Cmaj7) and must be read before lowercasing turns it into minor
+    return text
+      .replace(/^M(?![aAiI])/, 'maj')
+      .toLowerCase()
+      .replace(/^(?:majeure?|major|mayor|dur)/, 'maj')
+      .replace(/^(?:mineure?|minor|menor|moll)/, 'm');
+  }
+
+  function matchQuality(suffix) {
+    if (Object.prototype.hasOwnProperty.call(QUALITY_ALIASES, suffix)) return { qualityId: QUALITY_ALIASES[suffix], exact: true };
+    const q = QUALITIES.find((x) => x.id.toLowerCase().startsWith(suffix));
+    if (q) return { qualityId: q.id, exact: false };
+    const alias = Object.keys(QUALITY_ALIASES).find((k) => k.startsWith(suffix));
+    return alias ? { qualityId: QUALITY_ALIASES[alias], exact: false } : null;
+  }
+
+  // Closest chord of the atlas for a suffix it does not know: C13 -> C9, C7#9 -> C7
+  function nearestQuality(suffix) {
+    const simpler = suffix.replace(/1[13]/, '9');
+    for (let len = simpler.length; len > 0; len--) {
+      const part = simpler.slice(0, len);
+      if (Object.prototype.hasOwnProperty.call(QUALITY_ALIASES, part)) return QUALITY_ALIASES[part];
+    }
+    return null;
+  }
+
+  // Every reading of a query, best first. "Do7" is C7 (solfège) before D°7 (letter).
+  // unknown: the atlas has no such chord, qualityId is the closest one. slashBass: bass note left aside.
+  function parseChordCandidates(query) {
+    if (!query || typeof query !== 'string') return [];
+    let text = normalizeQuery(query);
+    if (!text) return [];
+
+    let slashBass = null;
+    const slash = /^(.+)\/([A-Ha-h][#b]?|do[#b]?|re[#b]?|mi[#b]?|fa[#b]?|sol[#b]?|la[#b]?|si[#b]?)$/i.exec(text);
+    if (slash) {
+      text = slash[1];
+      slashBass = noteName(readRoots(slash[2])[0].rootPc);
+    }
+
+    const readings = readRoots(text).map((r) => {
+      const suffix = normalizeSuffix(r.rest);
+      return Object.assign({ rootPc: r.rootPc, suffix }, matchQuality(suffix));
+    });
+    const known = readings.filter((r) => r.qualityId);
+    const ordered = [...known.filter((r) => r.exact), ...known.filter((r) => !r.exact)];
+    if (ordered.length) {
+      return ordered.map((r) => {
+        const out = { rootPc: r.rootPc, qualityId: r.qualityId, exact: r.exact };
+        return slashBass ? Object.assign(out, { slashBass }) : out;
+      });
+    }
+    return readings
+      .map((r) => ({ rootPc: r.rootPc, qualityId: nearestQuality(r.suffix), exact: false, unknown: true }))
+      .filter((r) => r.qualityId);
+  }
+
+  function readRoots(text) {
+    const roots = [];
+    const shift = { '#': 1, b: -1, '': 0 };
+    const sol = /^(do|re|mi|fa|sol|la|si)([#b]?)(.*)$/i.exec(text);
+    if (sol) roots.push({ rootPc: normalizePc(SOLFEGE_PC[sol[1].toLowerCase()] + shift[sol[2]]), rest: sol[3] });
+    const letter = /^([A-Ha-h])([#b]?)(.*)$/.exec(text);
+    if (letter) {
+      const name = letter[1].toUpperCase();
+      roots.push({ rootPc: normalizePc((name === 'H' ? 11 : LETTER_PC[name]) + shift[letter[2]]), rest: letter[3] });
+    }
+    return roots;
+  }
+
   function parseChordQuery(query) {
-    if (!query || typeof query !== 'string') return null;
-    const raw = query.trim().replace(/\s+/g, '');
-    if (!raw) return null;
-    const match = raw.match(/^([A-Ga-g])([#b♯♭]?)(.*)$/);
-    if (!match) return null;
-    const rootPc = parseNoteName(match[1] + match[2]);
-    if (rootPc === -1) return null;
-    const rest = match[3].toLowerCase();
-
-    const aliasMap = {
-      '': 'maj',
-      'maj': 'maj',
-      'major': 'maj',
-      'majeur': 'maj',
-      'm': 'm',
-      'min': 'm',
-      'minor': 'm',
-      'mineur': 'm',
-      '-': 'm',
-      '5': '5',
-      'power': '5',
-      '7': '7',
-      'dom7': '7',
-      'maj7': 'maj7',
-      'major7': 'maj7',
-      'm7': 'm7',
-      'min7': 'm7',
-      '-7': 'm7',
-      '6': '6',
-      'maj6': '6',
-      'm6': 'm6',
-      'min6': 'm6',
-      'sus4': 'sus4',
-      'sus': 'sus4',
-      'sus2': 'sus2',
-      'add9': 'add9',
-      'add2': 'add9',
-      '7sus4': '7sus4',
-      '7sus': '7sus4',
-      'dim': 'dim',
-      'o': 'dim',
-      '°': 'dim',
-      'dim7': 'dim7',
-      'o7': 'dim7',
-      '°7': 'dim7',
-      'aug': 'aug',
-      '+': 'aug',
-      'm7b5': 'm7b5',
-      'min7b5': 'm7b5',
-      'ø': 'm7b5',
-      'ø7': 'm7b5',
-      '9': '9',
-      'maj9': 'maj9',
-      'm9': 'm9',
-      'min9': 'm9'
-    };
-
-    if (aliasMap[rest]) {
-      return { rootPc, qualityId: aliasMap[rest], exact: true };
-    }
-    // Partial prefix match on quality id/symbol
-    const found = QUALITIES.find(
-      (q) => q.id.toLowerCase().startsWith(rest) || q.symbol.toLowerCase().startsWith(rest)
-    );
-    if (found) {
-      return { rootPc, qualityId: found.id, exact: false };
-    }
-    return { rootPc, qualityId: 'maj', exact: false };
+    return parseChordCandidates(query)[0] || null;
   }
 
   // Diatonic chords for Major and Natural Minor keys
@@ -254,6 +295,35 @@
         preferFlat
       };
     });
+  }
+
+  // Roman numeral and role of any chord in a key, including those outside the scale (bVII, IV7 in minor...)
+  const DEGREE_NAMES = {
+    major: ['I', 'bII', 'II', 'bIII', 'III', 'IV', '#IV', 'V', 'bVI', 'VI', 'bVII', 'VII'],
+    minor: ['I', 'bII', 'II', 'III', '#III', 'IV', '#IV', 'V', 'VI', '#VI', 'VII', '#VII']
+  };
+  const ROMAN_SUFFIX = { maj: '', m: '', m7: '7', m6: '6', m9: '9', dim: '°', dim7: '°7', m7b5: 'ø7', aug: '+' };
+
+  function describeDegree(rootPc, qualityId, keyRootPc, mode) {
+    const scale = mode === 'minor' ? 'minor' : 'major';
+    const semi = normalizePc(rootPc - keyRootPc);
+    const quality = QUALITY_MAP[qualityId];
+    const degree = DIATONIC_TEMPLATES[scale].find((d) => d.semitones === semi);
+    const isMinorThird = (id) => QUALITY_MAP[id].intervals.includes(3);
+    const hasThird = quality.intervals.includes(3) || quality.intervals.includes(4);
+    const scaleIsMinor = !!degree && isMinorThird(degree.triad);
+
+    // A power chord has no third: it follows the scale
+    const lower = qualityId === '5' ? scaleIsMinor : isMinorThird(qualityId);
+    const name = DEGREE_NAMES[scale][semi];
+    const suffix = ROMAN_SUFFIX[qualityId] !== undefined ? ROMAN_SUFFIX[qualityId] : quality.symbol;
+    const roman = (lower ? name.replace(/[IV]+/, (r) => r.toLowerCase()) : name) + suffix;
+
+    let role = degree ? degree.role : 'borrowed';
+    // Same degree but the other third: borrowed, except the major V of a minor key, its usual dominant
+    const swapped = degree && hasThird && scaleIsMinor !== isMinorThird(qualityId);
+    if (swapped && !(role === 'dominant' && scaleIsMinor)) role = 'borrowed';
+    return { roman, role };
   }
 
   // Recommend an easy guitarist capo fret for tricky keys (e.g., Bb -> Capo 3 plays G; F# -> Capo 2 plays E; Eb -> Capo 3 plays C)
@@ -393,10 +463,13 @@
     noteName,
     parseNoteName,
     formatChordName,
+    chordNoteName,
     getChordNotes,
     getIntervalForNote,
     parseChordQuery,
+    parseChordCandidates,
     getDiatonicChords,
+    describeDegree,
     preferFlatForKey,
     suggestCapo,
     identifyChordsFromFrets
