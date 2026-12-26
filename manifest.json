@@ -1,0 +1,18 @@
+{
+  "name": "FretAtlas — Visual Guitar Chord & Progression Atlas",
+  "short_name": "FretAtlas",
+  "description": "Explore guitar chords, voicings, progressions by key and style, reverse fretboard finder, and memory trainer.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0c0e13",
+  "theme_color": "#f59e0b",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

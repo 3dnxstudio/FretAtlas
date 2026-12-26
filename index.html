@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="description" content="FretAtlas — Visual Guitar Chord Explorer, Voicings, Keys, Progressions & Memory Trainer." />
+  <meta name="theme-color" content="#0c0e13" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="FretAtlas" />
+  <meta property="og:title" content="FretAtlas — Visual Guitar Chord & Progression Atlas" />
+  <meta property="og:description" content="Explore guitar chords, voicings, progressions by key & style, reverse fretboard finder, and spaced-repetition practice with realistic Web Audio guitar synthesis." />
+  <meta property="og:type" content="website" />
+  <title>FretAtlas — Guitar Chord &amp; Progression Atlas</title>
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
+  <link rel="apple-touch-icon" href="icon.svg" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/styles.css" />
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem('fretatlas_state_v1');
+        if (raw) {
+          var s = JSON.parse(raw);
+          if (s && (s.theme === 'light' || s.theme === 'dark')) {
+            document.documentElement.setAttribute('data-theme', s.theme);
+          }
+        }
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <header id="appHeader" class="app-header"></header>
+  <main id="appMain" class="app-main"></main>
+  <nav id="mobileNav" class="mobile-nav" aria-label="Mobile navigation"></nav>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script defer src="js/i18n.js"></script>
+  <script defer src="js/theory.js"></script>
+  <script defer src="js/voicings.js"></script>
+  <script defer src="js/progressions.js"></script>
+  <script defer src="js/audio.js"></script>
+  <script defer src="js/renderers.js"></script>
+  <script defer src="js/app.js"></script>
+</body>
+</html>
