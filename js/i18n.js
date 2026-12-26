@@ -379,7 +379,7 @@
       app: {
         title: 'FretAtlas',
         tagline: 'Visual Guitar Chord & Progression Atlas',
-        subtitle: 'Understand, visualize, and remember the fretboard'
+        subtitle: 'Understand, visualise, and remember the fretboard'
       },
       nav: {
         explorer: 'Explorer',
@@ -394,7 +394,7 @@
         intermediate: 'Intermediate',
         advanced: 'Advanced',
         beginnerDesc: 'Open chords, easy no-barre shapes, essential progressions',
-        intermediateDesc: 'E & A barre shapes, 7/sus/add9 colors, harmonic degrees',
+        intermediateDesc: 'E & A barre shapes, 7/sus/add9 colours, harmonic degrees',
         advancedDesc: 'Full fretboard, CAGED, triads, jazz voicings & extensions'
       },
       common: {
@@ -409,7 +409,7 @@
         playArpeggio: 'Arpeggio',
         play: 'Play',
         stop: 'Stop',
-        favorite: 'Favorite',
+        favorite: 'Favourite',
         saved: 'Saved',
         add: 'Add',
         remove: 'Remove',
@@ -464,7 +464,7 @@
       qualities: {
         groups: {
           core: 'Essentials',
-          seventh: '7ths & Color',
+          seventh: '7ths & Colour',
           suspended: 'Suspended & Add',
           extended: 'Extensions & Jazz'
         },
@@ -533,7 +533,7 @@
         diffOpenTip: 'Open position: let open strings ring and keep your hand relaxed.',
         diffEasyTip: 'Streamlined no-barre shape: great for smooth chord changes.',
         diffTriadTip: 'Compact upper triad: cuts through a mix cleanly and unlocks the neck.',
-        diffJazzTip: 'Clean shell/jazz voicing (often omits the 5th): maximum color, fewer fingers.',
+        diffJazzTip: 'Clean shell/jazz voicing (often omits the 5th): maximum colour, fewer fingers.',
         diffDeltaAdded: 'Place finger on string {string}, fret {fret}',
         diffDeltaRemoved: 'Lift finger on string {string} (becomes {state})',
         diffDeltaShifted: 'String {string}: slide fret {from} → fret {to}',
@@ -545,11 +545,11 @@
         showAllVoicings: 'Include advanced voicings',
         formulaLabel: 'Formula',
         notesLabel: 'Notes',
-        legendTitle: 'Interval color code',
+        legendTitle: 'Interval colour code',
         legendRoot: 'Root',
         legendThird: '3rd (Maj/Min)',
         legendFifth: '5th',
-        legendColor: '7th / Color',
+        legendColor: '7th / Colour',
         clickStringTip: 'Hover or click any note dot on the fretboard to inspect and hear it.',
         hoverDetail: 'String {string} · {fretLabel} · {note} · {interval}',
         fingerNames: { f1: 'Index', f2: 'Middle', f3: 'Ring', f4: 'Pinky' }
@@ -579,12 +579,12 @@
         roles: {
           tonic: 'Home / Rest',
           supertonic: 'Gentle Motion',
-          mediant: 'Color / Bridge',
+          mediant: 'Colour / Bridge',
           subdominant: 'Lift / Departure',
           dominant: 'Tension → Home',
           submediant: 'Emotional / Relative',
           leading: 'Strong Pull',
-          borrowed: 'Borrowed Color'
+          borrowed: 'Borrowed Colour'
         },
         patterns: {
           label: 'Strum Pattern',
@@ -621,7 +621,7 @@
         pivotSameShape: 'Exact same shape sliding {delta} fret(s)!',
         changeVoicing: 'Voicing',
         optimizeVoicings: 'Smooth positions',
-        optimizedMsg: 'Voicings optimized for minimal hand movement!',
+        optimizedMsg: 'Voicings optimised for minimal hand movement!',
         useSevenths: 'Enrich with 7ths',
         soundingAs: 'Sounds',
         playShape: 'Shape'
@@ -689,7 +689,7 @@
         minuteSameChord: 'Pick two different chords.',
         deckLabel: 'Practice Deck',
         deckLevel: 'My Level ({level})',
-        deckFavorites: 'My Favorites ({count})',
+        deckFavorites: 'My Favourites ({count})',
         deckKey: 'Current Key ({key})',
         promptPlay: 'Play this chord on your guitar',
         hintBtn: 'Hint',
@@ -698,7 +698,7 @@
         rateHard: 'Shaky',
         rateGood: 'Nailed it',
         masteryStats: 'Due: {due} · New: {fresh} · Mastered: {mastered} / {total}',
-        emptyDeck: 'No chords in this deck yet (star some favorites or switch deck).',
+        emptyDeck: 'No chords in this deck yet (star some favourites or switch deck).',
         hintBase: 'Shape: {shape} · Starts around fret {fret}.',
         hintNote: 'Your cue: "{note}"',
         transitionTitle: 'Master switching between two chords',
@@ -714,8 +714,8 @@
       notebook: {
         title: 'My Chord Notebook',
         subtitle: 'Your bookmarked chords, personal mnemonics, and saved progressions.',
-        favoritesTitle: 'Favorite Chords & Memory Cues',
-        noFavorites: 'No favorites yet. Click the ★ star in the Explorer to pin any chord.',
+        favoritesTitle: 'Favourite Chords & Memory Cues',
+        noFavorites: 'No favourites yet. Click the ★ star in the Explorer to pin any chord.',
         progressionsTitle: 'Saved Progressions',
         noProgressions: 'No saved progressions yet. Build or save one in "Keys & Progressions".',
         loadInProgressions: 'Open',

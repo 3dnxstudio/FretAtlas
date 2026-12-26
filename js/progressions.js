@@ -149,7 +149,7 @@
       names: { fr: 'Folk cristallin (add9 & sus)', en: 'Shimmering Indie Folk', es: 'Folk cristalino (add9)', de: 'Schimmernder Indie-Folk' },
       vibe: {
         fr: 'Des couleurs add9 et sus4 très faciles qui font sonner la guitare comme un disque.',
-        en: 'Effortless add9 & sus4 colors that make an acoustic guitar bloom.',
+        en: 'Effortless add9 & sus4 colours that make an acoustic guitar bloom.',
         es: 'Colores add9 y sus4 que hacen brillar la guitarra acústica.',
         de: 'Luftige add9- & sus4-Farben für modernen Akustik-Sound.'
       },
@@ -412,7 +412,7 @@
       names: { fr: 'Lo-Fi nocturne (m7 & maj7)', en: 'Rainy Night Lo-Fi (Minor)', es: 'Lo-Fi nocturno menor', de: 'Nächtlicher Moll-Lo-Fi' },
       vibe: {
         fr: 'Ambiance pluie à la fenêtre : des 7èmes très doux en mineur.',
-        en: 'Rainy-window vibes built on smooth minor 7th & major 7th colors.',
+        en: 'Rainy-window vibes built on smooth minor 7th & major 7th colours.',
         es: 'Ambiente de noche lluviosa con suaves acordes de 7ª.',
         de: 'Regenfenster-Stimmung mit weichen Moll- und Dur-Septakkorden.'
       },
@@ -629,7 +629,7 @@
       pattern: 'pop',
       names: { fr: 'Groove Dorien (i7 → IV7)', en: 'Dorian Funk Vamp (i7 → IV7)', es: 'Groove Dórico (i7 → IV7)', de: 'Dorischer Funk-Vamp (i7 → IV7)' },
       vibe: {
-        fr: 'Hypnotique et dansant : le IV majeur/7ème éclaire le mineur (esprit Santana / Funk).',
+        fr: 'Hypnotique et dansant : le IV majeur/7ème éclaire le mineur.',
         en: 'Hypnotic two-chord groove where major IV7 brightens the minor vamp.',
         es: 'Hipnótico y bailable: el IV7 ilumina el tono menor.',
         de: 'Hypnotischer Groove – der Dur-IV7 erhellt den Moll-Vamp.'
